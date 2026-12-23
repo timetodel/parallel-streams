@@ -711,6 +711,19 @@ function Get-FolderKey {
     return (([string]$Path) -replace '\\', '/').TrimEnd('/').ToLowerInvariant()
 }
 
+# Корень нынешнего рабочего дерева как ключ папки, приведённый один раз за запуск.
+$script:WaveBoardTreeRootKey = ''
+
+function Get-TreeRootKey {
+    # С корнем сверяется КАЖДАЯ заявка реестра («не своя ли»), и приводить его по разу на заявку — плата
+    # ни за что. Запоминаем только корень, который назвал git: пока он молчит, `Get-TreeRoot` отвечает
+    # текущей папкой, а её по ходу запуска могут сменить.
+    if ($script:WaveBoardTreeRootKey) { return $script:WaveBoardTreeRootKey }
+    $key = Get-FolderKey -Path (Get-TreeRoot)
+    if ($script:WaveBoardTreeRoot) { $script:WaveBoardTreeRootKey = $key }
+    return $key
+}
+
 function Get-RepositoryPlace {
     param([string]$Path)
     # Где стоит папка, за один запуск git: `Key` — общий служебный каталог git её репозитория, как ключ
@@ -1419,28 +1432,70 @@ function Get-WorktreeNameIndex {
     return $index
 }
 
+function Get-GitNamedFolders {
+    # Папки, про которые git знает больше, чем записано в заявке: живые рабочие деревья и корень
+    # нынешнего. У заявки такой папки носимые имена зависят от git, и считать их надо на каждом чтении
+    # заново; у любой другой они следуют из одного текста заявки. Ключ — `Get-FolderKey`.
+    $folders = New-FolderKeyMap
+    foreach ($key in (Get-WorktreeNameIndex).Keys) { $folders[$key] = $true }
+    $folders[(Get-TreeRootKey)] = $true
+    return $folders
+}
+
+function Select-DistinctNames {
+    param($Names)
+    # Непустые имена без повторов, в прежнем порядке, — то же, что `Where-Object { $_ } |
+    # Select-Object -Unique`, но без конвейера: имена считают у каждой заявки реестра.
+    #
+    # ‼️ Одинаковыми считаем РОВНО те имена, что и `Select-Object -Unique`: он сравнивает с учётом
+    # регистра и по культуре запуска, а не побайтово. Побайтово различаются и имена, которые он считает
+    # одним (ударение отдельным знаком, невидимая связка внутри), — и у потока молча появилось бы лишнее
+    # имя. `-ceq` стоит первым ради цены: вызов метода .NET обходится оболочке в несколько раз дороже
+    # её собственного сравнения.
+    $found = @()
+    foreach ($name in $Names) {
+        if (-not $name) { continue }
+        $known = $false
+        foreach ($other in $found) {
+            if ($other -ceq $name -or [string]::Compare($other, $name, $false) -eq 0) {
+                $known = $true
+                break
+            }
+        }
+        if (-not $known) { $found += $name }
+    }
+    return $found
+}
+
+function Get-ClaimRecordedNames {
+    param($Claim)
+    # Имена, записанные в САМОЙ заявке при объявлении: ветка и рабочая папка. Ни git, ни часы, ни
+    # соседние заявки на них не влияют. Отсев пустых и повторов — у вызывающего.
+    Get-StreamKey -Raw ([string]$Claim.branch)
+    Get-StreamKey -Raw ([string]$Claim.worktree)
+}
+
 function Get-ClaimCurrentNames {
     param($Claim)
     # Имена, которые поток носит СЕЙЧАС. Их три источника: записанные в заявке при объявлении
     # (ветка и рабочая папка), нынешняя ветка его рабочего дерева и — если это наша вкладка — то,
     # что видно прямо сейчас, на случай, когда git молчит вовсе.
+    #
+    # ‼️ Зовут её по разу на каждую прочитанную заявку, а дерева у подавляющего большинства заявок давно
+    # нет. Тело обязано оставаться дешёвым: ни конвейеров, ни вызовов методов .NET, ни приведения корня
+    # дерева на каждый вызов.
     if (-not $Claim) { return @(Get-CurrentKeys) }
-    $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($raw in @([string]$Claim.branch, [string]$Claim.worktree)) {
-        $names.Add((Get-StreamKey -Raw $raw))
-    }
     $here = Get-FolderKey -Path $Claim.worktree
     # Нынешние имена рабочего дерева берём из указателя, а не обходом всех деревьев.
-    $tree = $null
-    if ((Get-WorktreeNameIndex).TryGetValue($here, [ref]$tree)) {
-        foreach ($name in $tree) { $names.Add($name) }
-    }
-    # Своя ли это заявка — сверяем с КОРНЕМ дерева: заявка записывает его, а не ту папку, из которой
-    # вкладку случилось запустить.
-    if ($here -eq (Get-FolderKey -Path (Get-TreeRoot))) {
-        foreach ($key in (Get-CurrentKeys)) { $names.Add($key) }
-    }
-    return @($names | Where-Object { $_ } | Select-Object -Unique)
+    $tree = (Get-WorktreeNameIndex)[$here]
+    $names = @(
+        Get-ClaimRecordedNames -Claim $Claim
+        if ($null -ne $tree) { $tree }
+        # Своя ли это заявка — сверяем с КОРНЕМ дерева: заявка записывает его, а не ту папку, из которой
+        # вкладку случилось запустить.
+        if ($here -eq (Get-TreeRootKey)) { Get-CurrentKeys }
+    )
+    return (Select-DistinctNames -Names $names)
 }
 
 function Get-ClaimRememberedNames {
@@ -1454,6 +1509,8 @@ function Get-ClaimRememberedNames {
     # `-Current` — носимые имена заявки, если они у вызывающего уже есть: загрузчик реестра всё
     # равно считает их для записи, и второй запрос удваивал его цену.
     if (-not $Claim) { return @() }
+    # Помнить нечего — у большинства заявок так: прежних имён веток в них нет вовсе или список пуст.
+    if ($null -eq $Claim.former_branches -or @($Claim.former_branches).Count -eq 0) { return @() }
     $current = if ($PSBoundParameters.ContainsKey('Current')) {
         @($Current)
     } else {
@@ -1463,7 +1520,7 @@ function Get-ClaimRememberedNames {
         $key = Get-StreamKey -Raw ([string]$raw)
         if ($key -and $key -notin $current) { $key }
     }
-    return @($names | Select-Object -Unique)
+    return (Select-DistinctNames -Names $names)
 }
 
 function Get-ClaimTakenFrom {
@@ -1691,9 +1748,17 @@ function Set-ClaimSupersessions {
     # разворачивает вложенные списки, и переезды всех записей слиплись бы в один.
     $moves = [object[]]::new($count)
     for ($i = 0; $i -lt $count; $i++) {
-        $when = Get-ClaimMoment -Raw $records[$i].Record.claimed_at
+        # Нет в заявке ни одного из двух полей преемства — разбирать нечего, а таких заявок в реестре
+        # подавляющее большинство. Спрашиваем только, ЕСТЬ ли поле: что в нём считать переездом, решает
+        # сам разбор.
+        $claim = $records[$i].Record
+        if ($null -eq $claim.taken_from -and $null -eq $claim.past_takeovers) {
+            $moves[$i] = @()
+            continue
+        }
+        $when = Get-ClaimMoment -Raw $claim.claimed_at
         $mine = [System.Collections.Generic.List[object]]::new()
-        foreach ($move in (Get-ClaimTakeovers -Claim $records[$i].Record)) {
+        foreach ($move in (Get-ClaimTakeovers -Claim $claim)) {
             $mine.Add([pscustomobject]@{
                     Wave   = $move.Wave
                     Stream = $move.Stream
@@ -1705,20 +1770,17 @@ function Set-ClaimSupersessions {
         }
         $moves[$i] = @($mine)
     }
-    # Папка каждой записи, приведённая ОДИН раз, и записи, разложенные по папкам в порядке реестра.
+    # Папка каждой записи — ключ, приведённый загрузчиком, — и записи, разложенные по папкам в порядке
+    # реестра. Запись, собранная не загрузчиком, готового ключа не несёт: её папку приводим здесь, и так
+    # же поступает каждый, кто сверяет записи по папке.
     # Переезд называет папку, из которой забрал адрес, поэтому потерпевших ищем по этой папке, а не
     # обходом всего реестра на каждый переезд: переезды на записи, при том что каждая сданная заявка
     # хранится навсегда, только растут.
     $folders = [string[]]::new($count)
     $byFolder = New-FolderKeyMap
     for ($i = 0; $i -lt $count; $i++) {
-        $folders[$i] = Get-FolderKey -Path $records[$i].Record.worktree
-        $same = $null
-        if (-not $byFolder.TryGetValue($folders[$i], [ref]$same)) {
-            $same = [System.Collections.Generic.List[int]]::new()
-            $byFolder[$folders[$i]] = $same
-        }
-        $same.Add($i)
+        $folders[$i] = $records[$i].FolderKey ?? (Get-FolderKey -Path $records[$i].Record.worktree)
+        $byFolder[$folders[$i]] += @($i)
     }
     for ($i = 0; $i -lt $count; $i++) {
         # ‼️ СДАННАЯ заявка перенос всё равно держит. Соблазн пропустить её велик («вкладки нет,
@@ -1836,7 +1898,7 @@ function Set-ClaimSupersessions {
         $at = $records[$takenBy[$loser].Taker]
         while ($null -ne $at -and -not $seen.ContainsKey([string]$at.File)) {
             $seen[[string]$at.File] = $true
-            $next = $passedTo["$address>$(Get-FolderKey -Path $at.Record.worktree)"]
+            $next = $passedTo["$address>$($at.FolderKey ?? (Get-FolderKey -Path $at.Record.worktree))"]
             if ($null -eq $next -or $seen.ContainsKey([string]$records[$next.Index].File)) { break }
             $at = $records[$next.Index]
         }
@@ -1919,7 +1981,7 @@ function Get-StreamNames {
     if (-not $Claim) { return @(Get-CurrentKeys) }
     $here = Get-FolderKey -Path $Claim.worktree
     foreach ($entry in @($Claims)) {
-        if ((Get-FolderKey -Path $entry.Record.worktree) -ne $here) {
+        if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -ne $here) {
             continue
         }
         return @($entry.Keys)
@@ -1975,6 +2037,34 @@ function Get-ClaimFiles {
     return @()
 }
 
+function Get-ClaimTextFields {
+    param($Claim, $GitNamed)
+    # Поля записи реестра, которые следуют из ОДНОГО ТЕКСТА заявки: пока файл не изменился, они те же,
+    # когда их ни посчитай. Всё, что зависит от часов, от git и от соседних заявок, добавляет загрузчик —
+    # на каждом чтении заново. Состояния несданной заявки здесь поэтому нет: оно зависит от часов.
+    #
+    # ‼️ Имён, пришедших от git, здесь не бывает никогда. Папку знает git (`-GitNamed`, см.
+    # `Get-GitNamedFolders`) — берём только записанные в заявке, а нынешние доберёт загрузчик; не знает —
+    # `Get-ClaimCurrentNames` отвечает ровно записанными. Так она зовётся один раз на прочитанную заявку.
+    $folder = Get-FolderKey -Path $Claim.worktree
+    $current = @(if ($GitNamed[$folder]) {
+            Select-DistinctNames -Names (Get-ClaimRecordedNames -Claim $Claim)
+        } else {
+            Get-ClaimCurrentNames -Claim $Claim
+        })
+    $released = [string]$Claim.state -eq 'released'
+    return [pscustomobject]@{
+        WaveKey    = Get-WaveKey -Raw ([string]$Claim.wave)
+        StreamKey  = Get-StreamNumberKey -Raw ([string]$Claim.stream)
+        FolderKey  = $folder
+        Current    = $current
+        # Носимые имена отдаём запомненным готовыми: второй их запрос там удваивал цену каждой записи.
+        Remembered = @(Get-ClaimRememberedNames -Claim $Claim -Current $current)
+        State      = $(if ($released) { Get-ClaimState -Claim $Claim } else { '' })
+        Closed     = $released
+    }
+}
+
 function Get-Claims {
     param([string]$Dir, [switch]$Strict)
     # Весь реестр, с посчитанным состоянием. Порядок — по волне и номеру потока, чтобы показ не
@@ -1990,6 +2080,7 @@ function Get-Claims {
     # где на самом деле «не видно», и это ровно та подмена, на которой стояли все дыры этого
     # класса. Отвечает опись — она отличает «каталога нет» от «не смог посмотреть».
     $claims = [System.Collections.Generic.List[object]]::new()
+    $gitNamed = $null
     foreach ($file in (Get-ClaimFiles -Dir $Dir -Strict:$Strict)) {
         $read = Read-ClaimRecord -Path $file -Strict:$Strict
         # ‼️ Строгому читателю ЛЮБОЙ исход, кроме «прочитали», — отказ вслух. Для того, кто
@@ -2009,20 +2100,25 @@ function Get-Claims {
         }
         $record = $read.Record
         if (-not $record) { continue }
-        $state = Get-ClaimState -Claim $record
-        # Носимые имена считаем один раз и отдаём запомненным: второй их запрос там удваивал цену
-        # каждой записи.
-        $current = @(Get-ClaimCurrentNames -Claim $record)
+        # Git спрашиваем один раз на чтение и только тогда, когда в реестре есть хоть одна заявка.
+        if ($null -eq $gitNamed) { $gitNamed = Get-GitNamedFolders }
+        $fields = Get-ClaimTextFields -Claim $record -GitNamed $gitNamed
+        $current = $fields.Current
+        $remembered = $fields.Remembered
+        if ($gitNamed[$fields.FolderKey]) {
+            $current = @(Get-ClaimCurrentNames -Claim $record)
+            $remembered = @(Get-ClaimRememberedNames -Claim $record -Current $current)
+        }
         $claims.Add([pscustomobject]@{
                 File         = $file
                 Record       = $record
-                WaveKey      = Get-WaveKey -Raw ([string]$record.wave)
-                StreamKey    = Get-StreamNumberKey -Raw ([string]$record.stream)
+                WaveKey      = $fields.WaveKey
+                StreamKey    = $fields.StreamKey
                 Current      = $current
-                Remembered   = @(Get-ClaimRememberedNames -Claim $record -Current $current)
+                Remembered   = $remembered
                 Keys         = @()
                 Silenced     = @()
-                State        = $state
+                State        = $(if ($fields.Closed) { $fields.State } else { Get-ClaimState -Claim $record })
                 # ‼️ ЕДИНЫЙ признак «запись закрыта» — на нём стоят ВСЕ решающие места комплекта:
                 # соперники за номер, раздача имён, сверка адресата, судьба находки, сдача, закрытие
                 # находки, обе отметки живости и сторож доставки. Прежде каждое спрашивало по-своему,
@@ -2030,7 +2126,7 @@ function Get-Claims {
                 # Перенос в файле проигравшей не отражён вовсе (её файл не трогают), поэтому она
                 # продолжала бы получать почту нового владельца адреса и гасить её у него — та же
                 # беда, что и при задвоенном адресе, только с другой стороны.
-                Closed       = ($state -eq 'сдан')
+                Closed       = $fields.Closed
                 # Отдельно от закрытости: «адрес забрали» и «поток сдан» лечат по-разному, и
                 # говорят человеку разное. Заполняется вторым проходом ниже, как и `TakenBy`.
                 Superseded   = $false
@@ -2047,6 +2143,9 @@ function Get-Claims {
                 # Нужна там, где ведущей записи не осталось вовсе: посылать человека в среднюю
                 # папку цепочки нельзя, про этот адрес там уже нет ничего.
                 AddressChainEnd = $null
+                # Рабочая папка, приведённая для сравнения. С папкой каждой записи сверяются и разбор
+                # переездов, и поиск своей заявки, и порядок показа — приводим её один раз.
+                FolderKey    = $fields.FolderKey
             })
     }
     # ‼️ Имена раздаём ВТОРЫМ проходом, когда весь реестр уже собран: на кого отзовётся имя,
@@ -2062,13 +2161,23 @@ function Get-Claims {
     # ‼️ Перенос адреса разбираем ДО раздачи имён: погашенная запись теряет вместе с адресом и своё
     # право отзываться на имена, а раздача имён смотрит на признак закрытости. Поменяй проходы
     # местами — и проигравшая вкладка отняла бы имя ветки у нового владельца адреса.
-    return @((Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries @($claims))) |
-            Sort-Object -Property @(
-                @{ Expression = { $_.WaveKey } }
-                @{ Expression = { $_.StreamKey } }
-                @{ Expression = { (Get-ClaimOrder -Claim $_.Record).When } }
-                @{ Expression = { (Get-ClaimOrder -Claim $_.Record).Path } }
-            ))
+    #
+    # Ключи порядка раскладываем заранее и сортируем по готовым значениям: блок кода на каждый ключ
+    # каждой записи стоил дороже самой сортировки. Время объявления — то же, что у `Get-ClaimOrder`:
+    # почти всегда оно уже разобрано в дату, и спрашивать её незачем. Путь дерева там — ключ папки, а он
+    # в записи готов.
+    $rows = foreach ($entry in (Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries @($claims)))) {
+        $when = $entry.Record.claimed_at
+        if ($when -isnot [datetime]) { $when = (Get-ClaimOrder -Claim $entry.Record).When }
+        [pscustomobject]@{
+            Wave   = $entry.WaveKey
+            Stream = $entry.StreamKey
+            When   = $when
+            Path   = $entry.FolderKey
+            Entry  = $entry
+        }
+    }
+    return @(foreach ($row in ($rows | Sort-Object -Property Wave, Stream, When, Path)) { $row.Entry })
 }
 
 function Find-Claims {
@@ -2128,8 +2237,8 @@ function Find-ClaimByWorktree {
     $wanted = @($Paths | ForEach-Object { Get-FolderKey -Path $_ } |
             Where-Object { $_ } | Select-Object -Unique)
     if ($wanted.Count -eq 0) { return $null }
-    $mine = @($Claims | Where-Object {
-            (Get-FolderKey -Path $_.Record.worktree) -in $wanted
+    $mine = @(foreach ($entry in @($Claims)) {
+            if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -in $wanted) { $entry }
         })
     # Незакрытость спрашиваем ЕДИНЫМ признаком: перенесённая запись в своём файле выглядит открытой
     # (её файл не трогают), и, читай мы поле напрямую, вкладка, у которой адрес забрали, считала бы
@@ -2156,6 +2265,13 @@ function Get-ClaimEntry {
     # записанной рабочей папке.
     if (-not $Claims) { return $null }
     if ($Path) {
+        # Сперва путь КАК ЕСТЬ: опись каталога и имя своей заявки складывают его одинаково, и приводить
+        # путь каждой записи реестра обычно незачем. Регистра при этом не различаем, как не различает его
+        # и сверка по приведённому пути ниже: из двух файлов, разных одним регистром, обе назовут одного
+        # и того же — первого по порядку реестра.
+        foreach ($entry in @($Claims)) {
+            if ($entry.File -eq $Path) { return $entry }
+        }
         $wanted = Get-FolderKey -Path $Path
         foreach ($entry in @($Claims)) {
             if ((Get-FolderKey -Path $entry.File) -eq $wanted) { return $entry }
@@ -2164,7 +2280,9 @@ function Get-ClaimEntry {
     if ($Claim -and $Claim.worktree) {
         $here = Get-FolderKey -Path $Claim.worktree
         # Незакрытая предпочтительнее: в переиспользованной папке рядом лежит и сданная запись.
-        $mine = @($Claims | Where-Object { (Get-FolderKey -Path $_.Record.worktree) -eq $here })
+        $mine = @(foreach ($entry in @($Claims)) {
+                if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -eq $here) { $entry }
+            })
         $open = @($mine | Where-Object { -not $_.Closed })
         if ($open.Count -eq 1) { return $open[0] }
         if ($mine.Count -eq 1) { return $mine[0] }
