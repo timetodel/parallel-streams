@@ -28,16 +28,19 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11000,6 +11003,1640 @@ def test_reading_the_registry_costs_the_same_per_claim_however_big_it_grows(
         "записи и обязан отдать их запомненным именам; дай тем спросить заново — и каждая запись "
         "платит за свои носимые имена дважды"
     )
+
+
+# ─── Кэш заявок: чтение не открывает того, что не менялось ───────────────────────────────────────
+#
+# Заявка остаётся в реестре навсегда, а чтение открывало каждую на каждом ходу вкладки и на каждом
+# коммите: на тысяче заявок сторожа обрываются по пределу времени и молча не делают ничего. Поэтому
+# рядом с реестром лежит производный кэш — `streams-cache/claims-<рецепт>.txt`. Какие заявки есть,
+# по-прежнему решает опись каталога, а запись кэша годится, только пока файл заявки тот же самый.
+#
+# ‼️ Ошибка кэша — это не медленный ответ, а неверный или молча пропавший: сторожа кончаются на
+# «любая неожиданность — выйти нулём». Поэтому проверки сверяют чтение с кэшем и чтение без него поле
+# в поле, вместе с типами, а сколько работы сделано, считают по ОТКРЫТЫМ заявкам, а не по времени.
+#
+# Проверяется одна функция библиотеки — `Get-Claims`. Запуск оболочки на загруженной машине — самое
+# дорогое во всём наборе, поэтому на весь раздел она одна: читает реестр по просьбе проверки.
+# Библиотека подключается к каждому чтению заново и в чистой области, так что памяти прошлого чтения у
+# него нет — как у нового процесса сторожа. Отдельные процессы заводятся только там, где без них не
+# обойтись: чтение убивают или читают сразу несколько.
+
+CLAIM_CACHE_MARK = "parallel-streams claim cache"
+
+# Числа кэша лежат в библиотеке маленькими функциями, чтобы стенд мог их подменить и не ждать.
+CLAIM_CACHE_NUMBERS = {
+    # Как часто долгое чтение откладывает сделанное, секунд.
+    "Get-ClaimCacheSaveSeconds": 2,
+    # Сколько перечитанных заявок ещё не повод переписывать файл.
+    "Get-ClaimCacheRewriteCount": 32,
+    # Запас: заявка, записанная позже, читается, но не запоминается, секунд.
+    "Get-ClaimCacheSettleSeconds": 10,
+    # Сколько живёт кэш, которым никто не пользуется, суток.
+    "Get-ClaimCacheKeepDays": 30,
+}
+
+CLAIM_READING_STAND = r"""#Requires -Version 7
+param($Ask)
+$ErrorActionPreference = 'Stop'
+. $Ask.lib
+# Файл библиотеки меняют под уже загруженным кодом — так выглядит обновление посреди работы сторожа.
+if ($Ask.swap) { [System.IO.File]::Copy($Ask.swap, $Ask.lib, $true) }
+
+$numbers = [ordered]@{}
+foreach ($name in @($Ask.number_names)) {
+    $numbers[$name] = if (Test-Path -LiteralPath "function:$name") { & $name } else { $null }
+}
+if ($null -ne $Ask.save_seconds) { function Get-ClaimCacheSaveSeconds { return $script:Ask.save_seconds } }
+if ($null -ne $Ask.rewrite_after) { function Get-ClaimCacheRewriteCount { return $script:Ask.rewrite_after } }
+if ($null -ne $Ask.settle_seconds) { function Get-ClaimCacheSettleSeconds { return $script:Ask.settle_seconds } }
+if ($null -ne $Ask.alive_hours) { function Get-AliveHours { return $script:Ask.alive_hours } }
+if ($null -ne $Ask.patience_ms) {
+    function Get-ClaimReadTimeoutMs { param([switch]$Strict) return $script:Ask.patience_ms }
+}
+# Рабочие деревья и место вкладки называет проверка, а не git: под проверкой чтение реестра.
+function Get-Worktrees {
+    foreach ($tree in @($script:Ask.trees)) {
+        [pscustomobject]@{ path = $tree.path; branch = $tree.branch; live = $false }
+    }
+}
+function Get-TreeRoot { param([switch]$Strict) return $script:Ask.root }
+function Get-CurrentKeys { return @($script:Ask.own_names) }
+
+$script:CacheDir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Ask.dir), 'streams-cache')
+function Get-StandCacheHead {
+    # Первая строка файла кэша; пусто — файла нет. Делимся файлом на всё: стенд не вправе мешать замене.
+    if (-not [System.IO.Directory]::Exists($script:CacheDir)) { return '' }
+    foreach ($file in [System.IO.Directory]::GetFiles($script:CacheDir, 'claims-*.txt')) {
+        $reader = [System.IO.StreamReader]::new([System.IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete'))
+        try { return $reader.ReadLine() } finally { $reader.Dispose() }
+    }
+    return ''
+}
+
+$script:Opened = [System.Collections.Generic.List[string]]::new()
+$script:OnDisk = [System.Collections.Generic.List[int]]::new()
+$script:RealRead = ${function:Read-ClaimRecord}
+function Read-ClaimRecord {
+    param([string]$Path, [switch]$Strict)
+    $script:Opened.Add([System.IO.Path]::GetFileNameWithoutExtension($Path))
+    if ($script:Opened.Count -eq $script:Ask.at) {
+        if ($script:Ask.deed -eq 'kill') {
+            # Именно убить: ни `finally`, ни `catch` не отработают — так среда обрывает хук.
+            [System.Diagnostics.Process]::GetCurrentProcess().Kill()
+            Start-Sleep -Seconds 600
+        } elseif ($script:Ask.deed -eq 'snapshot') {
+            # Что осталось бы на диске, оборвись чтение на этой заявке.
+            $null = [System.IO.Directory]::CreateDirectory($script:Ask.aside)
+            if ([System.IO.Directory]::Exists($script:CacheDir)) {
+                foreach ($file in [System.IO.Directory]::GetFiles($script:CacheDir)) {
+                    [System.IO.File]::Copy($file, [System.IO.Path]::Combine($script:Ask.aside, [System.IO.Path]::GetFileName($file)))
+                }
+            }
+        } elseif ($script:Ask.deed -eq 'neighbour') {
+            # Сосед в этот миг закончил своё чтение и положил свой файл.
+            $null = [System.IO.Directory]::CreateDirectory($script:CacheDir)
+            [System.IO.File]::Copy($script:Ask.aside, $script:Ask.cache, $true)
+        }
+    }
+    if ($script:Ask.watch) {
+        $head = Get-StandCacheHead
+        $script:OnDisk.Add($(if ($head) { [int]($head -split ' ')[5] } else { -1 }))
+    }
+    return (& $script:RealRead @PSBoundParameters @args)
+}
+$script:Carried = 0
+$script:RealCarried = ${function:Get-ClaimCurrentNames}
+function Get-ClaimCurrentNames {
+    param($Claim)
+    $script:Carried++
+    return (& $script:RealCarried -Claim $Claim)
+}
+if ($Ask.stumble) {
+    # Первое же обращение за состоянием срывается: у чтения с кэшем оно приходится на запись кэша.
+    $script:Stumbled = $false
+    $script:RealState = ${function:Get-ClaimState}
+    function Get-ClaimState {
+        param($Claim)
+        if (-not $script:Stumbled) { $script:Stumbled = $true; throw 'сбой стенда посреди чтения' }
+        return (& $script:RealState -Claim $Claim)
+    }
+}
+
+function Format-StandValue {
+    param($Value)
+    # Значение вместе с типом: «5» строкой и 5 числом, один элемент и список из одного — разные вещи.
+    if ($null -eq $Value) { return 'пусто' }
+    $kind = $Value.GetType().Name
+    if ($Value -is [string]) { return "$kind «$Value»" }
+    if ($Value -is [datetime]) { return "$kind $($Value.ToString('o')) $($Value.Kind)" }
+    if ($kind -eq 'PSCustomObject') {
+        $fields = foreach ($field in $Value.PSObject.Properties) {
+            "$($field.Name)=$(Format-StandValue -Value $field.Value)"
+        }
+        return "{$($fields -join '; ')}"
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = foreach ($item in $Value) { Format-StandValue -Value $item }
+        return "${kind}[$($items -join ', ')]"
+    }
+    return "$kind $([string]$Value)"
+}
+function Get-StandPicture {
+    param($Claims)
+    foreach ($entry in $Claims) {
+        $fields = [ordered]@{ заявка = [System.IO.Path]::GetFileNameWithoutExtension($entry.File) }
+        foreach ($field in $entry.PSObject.Properties) {
+            $value = $field.Value
+            if ($field.Name -ne 'Record' -and $null -ne $value -and $value.GetType().Name -eq 'PSCustomObject') {
+                # Ссылка на запись этого же списка: решающие места сверяют её с записью, и двойник не годится.
+                $same = @($Claims | Where-Object { [object]::ReferenceEquals($_, $value) }).Count
+                $fields[$field.Name] = "$(if ($same -eq 1) { 'запись' } else { 'ДВОЙНИК' }) $([System.IO.Path]::GetFileNameWithoutExtension($value.File))"
+            } else {
+                $fields[$field.Name] = Format-StandValue -Value $value
+            }
+        }
+        $fields['строка показа'] = Format-ClaimLine -Claim $entry
+        $fields
+    }
+}
+
+$readings = foreach ($round in @($Ask.rounds)) {
+    if ($round.put) { [System.IO.File]::Copy($round.put, $Ask.cache, $true) }
+    if ($round.drop) {
+        try { [System.IO.File]::Delete($Ask.cache) } catch { $null = $_ }
+    }
+    $script:Opened.Clear()
+    $script:OnDisk.Clear()
+    $script:Carried = 0
+    $claims = @()
+    $refusal = ''
+    try {
+        $claims = @(Get-Claims -Dir $Ask.dir -Strict:([bool]$Ask.strict))
+    } catch {
+        $refusal = $_.Exception.Message
+    }
+    [ordered]@{
+        opened  = @($script:Opened)
+        on_disk = @($script:OnDisk)
+        carried = $script:Carried
+        refusal = $refusal
+        picture = @(Get-StandPicture -Claims $claims)
+        head    = if ($round.put) { Get-StandCacheHead } else { '' }
+    }
+}
+return [ordered]@{ numbers = $numbers; readings = @($readings) }
+"""
+
+# Живёт, пока идут проверки раздела: строка на вход — просьба, строка на выход — ответ. Обе строки
+# состоят из одних знаков ASCII, поэтому кодировка консоли на них не влияет.
+CLAIM_READER_STAND = r"""#Requires -Version 7
+param([string]$Reading)
+$ErrorActionPreference = 'Stop'
+$held = [System.Collections.Generic.List[object]]::new()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $answer = @{}
+    try {
+        $ask = $line | ConvertFrom-Json
+        if ($ask.verb -eq 'read') {
+            $answer = & $Reading $ask
+        } elseif ($ask.verb -eq 'date') {
+            foreach ($path in @($ask.paths)) {
+                if ($null -ne $ask.created) {
+                    [System.IO.File]::SetCreationTimeUtc($path, [datetime]::UnixEpoch.AddSeconds($ask.created))
+                }
+                [System.IO.File]::SetLastWriteTimeUtc($path, [datetime]::UnixEpoch.AddSeconds($ask.written))
+            }
+        } elseif ($ask.verb -eq 'stamp') {
+            $info = [System.IO.FileInfo]::new($ask.path)
+            $answer = @{
+                length  = $info.Length
+                written = ($info.LastWriteTimeUtc - [datetime]::UnixEpoch).TotalSeconds
+                created = ($info.CreationTimeUtc - [datetime]::UnixEpoch).TotalSeconds
+            }
+        } elseif ($ask.verb -eq 'hold') {
+            foreach ($path in @($ask.paths)) {
+                $held.Add([System.IO.File]::Open($path, 'Open', 'Read', 'None'))
+            }
+        } elseif ($ask.verb -eq 'free') {
+            foreach ($stream in $held) { $stream.Dispose() }
+            $held.Clear()
+        }
+    } catch {
+        $answer = @{ failure = "$($_.Exception.Message) $($_.ScriptStackTrace)" }
+    }
+    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $answer -Compress -Depth 8 -EscapeHandling EscapeNonAscii))
+    [Console]::Out.Flush()
+}
+"""
+
+
+@dataclass
+class Reading:
+    """Что вышло из одного чтения реестра."""
+
+    opened: list[str]  # какие заявки открывали, по порядку: имена файлов без расширения
+    on_disk: list[int]  # сколько записей обещал файл кэша при каждом открытии; -1 — файла нет
+    carried: int  # сколько раз вычисляли носимые имена заявки
+    refusal: str  # чем отказал строгий читатель; пусто — не отказал
+    picture: list[dict[str, str]]  # список заявок: поле → значение вместе с типом
+    head: str  # первая строка файла кэша после чтения, если перед ним файл подкладывали
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(entry["заявка"] for entry in self.picture)
+
+    def of(self, claim: str) -> dict[str, str]:
+        """Запись списка по имени файла её заявки."""
+        found = [entry for entry in self.picture if entry["заявка"] == claim]
+        assert len(found) == 1, f"заявка «{claim}» встретилась в списке раз: {len(found)}"
+        return found[0]
+
+
+class ClaimReader:
+    """Одна оболочка на многие чтения реестра. Убитая посреди чтения поднимается заново сама."""
+
+    # Столько ждём ответа, прежде чем счесть оболочку зависшей. С большим запасом: на машине, занятой
+    # до предела, один только подъём оболочки идёт минутами.
+    PATIENCE = 1800
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.process: subprocess.Popen[str] | None = None
+
+    def start(self) -> None:
+        assert pwsh
+        self.home.mkdir(parents=True, exist_ok=True)
+        reading = self.home / "claim-reading-stand.ps1"
+        reading.write_text(CLAIM_READING_STAND, encoding="utf-8")
+        stand = self.home / "claim-reader-stand.ps1"
+        stand.write_text(CLAIM_READER_STAND, encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env["CLAUDE_CONFIG_DIR"] = str(self.home / "claude-config")
+        with (self.home / "stderr.txt").open("ab") as errors:
+            self.process = subprocess.Popen(
+                [pwsh, "-NoProfile", "-File", str(stand), "-Reading", str(reading)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+                encoding="utf-8",
+                cwd=str(self.home),
+                env=env,
+            )
+
+    def close(self) -> None:
+        if self.process is None:
+            return
+        process, self.process = self.process, None
+        try:
+            process.communicate(timeout=60)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            process.kill()
+            process.wait()
+
+    def send(self, verb: str, **ask: object) -> None:
+        if self.process is None:
+            self.start()
+        assert self.process is not None and self.process.stdin is not None
+        self.process.stdin.write(json.dumps({"verb": verb, **ask}) + "\n")
+        self.process.stdin.flush()
+
+    def answer(self) -> dict[str, Any] | None:
+        """Ответ на просьбу; None — оболочки не стало раньше, чем она ответила."""
+        assert self.process is not None and self.process.stdout is not None
+        watchdog = threading.Timer(self.PATIENCE, self.process.kill)
+        watchdog.start()
+        try:
+            line = self.process.stdout.readline()
+        finally:
+            watchdog.cancel()
+        if not line:
+            self.close()
+            return None
+        said = json.loads(line)
+        assert "failure" not in said, f"сорвался сам стенд: {said['failure']}"
+        return said
+
+    def ask(self, verb: str, **ask: object) -> dict[str, Any]:
+        self.send(verb, **ask)
+        said = self.answer()
+        assert said is not None, "оболочка стенда не ответила: " + (
+            self.home / "stderr.txt"
+        ).read_text(encoding="utf-8", errors="replace")
+        return said
+
+    def reading(self, registry: Path, **stand: object) -> dict[str, object]:
+        """Просьба прочитать реестр: где он, что вокруг него и что в этом чтении подменить."""
+        return {
+            "lib": str(COORDINATION_DIR / "lib" / "wave-board-lib.ps1"),
+            "dir": str(registry),
+            "number_names": list(CLAIM_CACHE_NUMBERS),
+            "trees": [],
+            "root": stand_tree("elsewhere"),
+            "own_names": ["elsewhere"],
+            "rounds": [{}],
+            **stand,
+        }
+
+    def read_rounds(self, registry: Path, **stand: object) -> list[Reading]:
+        said = self.ask("read", **self.reading(registry, **stand))
+        return [Reading(**one) for one in said["readings"]]
+
+    def read(self, registry: Path, **stand: object) -> Reading:
+        return self.read_rounds(registry, **stand)[0]
+
+    def date(self, paths: list[Path], written: float, created: float | None = None) -> None:
+        """Ставит время записи, а если названо — и время создания там, где система это умеет."""
+        self.ask("date", paths=[str(path) for path in paths], written=written, created=created)
+
+    def settle(self, registry: Path, *names: str, days: float = 3) -> None:
+        """Делает заявки давно записанными: только такие кэш и запоминает. Имён нет — все сразу."""
+        paths = [registry / f"{name}.json" for name in names] or sorted(registry.glob("*.json"))
+        when = float(int(time.time() - days * 24 * 3600))
+        self.date(paths, written=when, created=when)
+
+
+@pytest.fixture(scope="module")
+def claim_reader(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ClaimReader]:
+    reader = ClaimReader(tmp_path_factory.mktemp("claim-reader"))
+    yield reader
+    reader.close()
+
+
+def stand_tree(name: str) -> str:
+    return f"C:/stand/trees/{name}"
+
+
+def lay_claim(registry: Path, name: str, text: str) -> Path:
+    """Кладёт заявку так, как её пишет любая версия комплекта: боковой файл и перенос на место.
+
+    О кэше такая запись не знает ничего — ровно как копия комплекта, вышедшая до него.
+    """
+    registry.mkdir(parents=True, exist_ok=True)
+    path = registry / f"{name}.json"
+    side = registry / f"{name}.tmp-1"
+    side.write_bytes(text.encode("utf-8"))
+    os.replace(side, path)
+    return path
+
+
+def plain_claim(number: int, **extra: object) -> str:
+    """Незатейливая заявка на своём адресе; каждая третья сдана."""
+    fields = open_claim(
+        stand_tree(f"c{number:02}"),
+        stream=str(number),
+        branch=f"feat/c{number:02}",
+        former_branches=[f"feat/c{number:02}-old"],
+        claimed_at="2026-01-10T10:00:00",
+        seen_at="2026-01-10T12:00:00",
+    )
+    if number % 3 == 0:
+        fields["state"] = "released"
+    return json.dumps({**fields, **extra}, ensure_ascii=False, indent=2)
+
+
+def lay_plain_claims(reader: ClaimReader, registry: Path, count: int, first: int = 1) -> list[str]:
+    """Давно записанные незатейливые заявки `c01`, `c02`, …; возвращает их имена."""
+    names = [f"c{number:02}" for number in range(first, first + count)]
+    for number, name in enumerate(names, start=first):
+        lay_claim(registry, name, plain_claim(number))
+    reader.settle(registry, *names)
+    return names
+
+
+def cache_dir(registry: Path) -> Path:
+    return registry.parent / "streams-cache"
+
+
+@dataclass
+class ClaimCache:
+    """Файл кэша, разобранный по договорённому виду."""
+
+    path: Path
+    recipe: str
+    lines: list[str]
+
+    @property
+    def entries(self) -> list[tuple[str, dict[str, Any]]]:
+        """Чья заявка → её запись. Имя файла заявки узнаём по виду значения, а не по имени поля."""
+        found = []
+        for line in self.lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                raise AssertionError(f"строка кэша — не строгий JSON: {line}") from None
+            files = [text for text in entry.values() if str(text).endswith(".json")]
+            assert len(files) == 1, f"в записи кэша не узнать имени файла заявки: {line}"
+            found.append((files[0][: -len(".json")], entry))
+        return found
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(name for name, _ in self.entries)
+
+    def text(self, lines: list[str], entries: int | None = None) -> bytes:
+        """Файл из этих строк с ВЕРНОЙ первой: по метке, рецепту и отпечатку подделки не узнать."""
+        body = "\n".join(lines).encode("utf-8")
+        count = len(lines) if entries is None else entries
+        head = f"{CLAIM_CACHE_MARK} 1 {self.recipe} {count} {hashlib.sha256(body).hexdigest()}\n"
+        return head.encode("utf-8") + body
+
+
+def claim_cache(registry: Path) -> ClaimCache:
+    """Единственный файл кэша рядом с реестром — и проверка, что вид у него договорённый.
+
+    Первая строка: метка, рецепт, число записей, отпечаток остального. Дальше — по записи на строку.
+    """
+    folder = cache_dir(registry)
+    files = sorted(folder.iterdir()) if folder.exists() else []
+    assert files, (
+        "кэша заявок нет: чтение реестра не оставило рядом с ним streams-cache/claims-*.txt"
+    )
+    assert len(files) == 1, f"в каталоге кэша лишнее: {[file.name for file in files]}"
+    head, _, body = files[0].read_bytes().partition(b"\n")
+    found = re.fullmatch(
+        re.escape(CLAIM_CACHE_MARK) + r" 1 ([0-9a-f]{16}) ([0-9]+) ([0-9a-f]{64})",
+        head.decode("utf-8", errors="replace"),
+    )
+    assert found, f"первая строка кэша не того вида: {head!r}"
+    assert files[0].name == f"claims-{found[1]}.txt", f"{files[0].name}, а рецепт — {found[1]}"
+    assert hashlib.sha256(body).hexdigest() == found[3], (
+        "отпечаток в первой строке не от этого текста"
+    )
+    lines = body.decode("utf-8").split("\n")
+    assert len(lines) == int(found[2]), f"обещано записей {found[2]}, а строк {len(lines)}"
+    return ClaimCache(path=files[0], recipe=found[1], lines=lines)
+
+
+def read_without_cache(reader: ClaimReader, registry: Path, **stand: object) -> Reading:
+    """Полное чтение, с которым сверяют: кэш отложен в сторону, а новый заводить не велено."""
+    folder = cache_dir(registry)
+    aside = folder.with_name("streams-cache-aside")
+    if folder.exists():
+        folder.rename(aside)
+    got = reader.read(registry, **{**stand, "rewrite_after": 10**6})
+    assert not folder.exists(), "кэш заведён, хотя перечитано меньше, чем стоит записи"
+    if aside.exists():
+        aside.rename(folder)
+    return got
+
+
+def assert_same_reading(got: Reading, full: Reading, scene: str) -> None:
+    """Чтение с кэшем дало ровно то, что полное: каждое поле с его типом, порядок, показ и отказ."""
+    assert got.refusal == full.refusal, f"{scene}: отказ другой — {got.refusal!r}"
+    order = [entry["заявка"] for entry in got.picture]
+    assert order == [entry["заявка"] for entry in full.picture], f"{scene}: список заявок другой"
+    differences = [
+        f"{theirs['заявка']}, {name}: {mine.get(name)} вместо {theirs.get(name)}"
+        for mine, theirs in zip(got.picture, full.picture)
+        for name in {**theirs, **mine}
+        if mine.get(name) != theirs.get(name)
+    ]
+    assert not differences, f"{scene}: чтение разошлось с полным\n" + "\n".join(differences)
+
+
+def every_kind_of_claim() -> dict[str, str]:
+    """По заявке каждого вида, какой бывает в реестре: имя файла → текст."""
+
+    def at(hour: int) -> str:
+        return f"2026-01-10T{hour}:00:00"
+
+    def move(tree: str, hour: int) -> dict[str, object]:
+        return {TAKEN_FROM_FIELD: tree, TAKEN_AT_FIELD: at(hour)}
+
+    old: dict[str, object] = {"claimed_at": at(10), "seen_at": at(12)}
+    fields: dict[str, dict[str, object]] = {
+        "живая": open_claim(
+            stand_tree("live"),
+            stream="1",
+            branch="feat/live",
+            former_branches=["feat/live-now", "feat/live-old"],
+            claimed_at=at(10),
+            seen_at=hours_ago(1),
+        ),
+        "своя": open_claim(
+            stand_tree("own"),
+            stream="2",
+            branch="feat/own",
+            former_branches=["feat/shared-old"],
+            claimed_at=at(10),
+            seen_at=hours_ago(2),
+        ),
+        # Имя потока выглядит временем: разбор JSON превращает такую строку в дату.
+        "молчит": open_claim(
+            stand_tree("silent"),
+            stream="3",
+            branch="feat/silent",
+            former_branches=["feat/shared-old", "feat/silent-old"],
+            name="2026-08-24T10:00:00",
+            tasks="1-3",
+            **old,
+        ),
+        "сдана": open_claim(
+            stand_tree("done"),
+            wave="wave8",
+            stream="1",
+            state="released",
+            branch="feat/done",
+            former_branches=["2026-09-04T01:02:03", "feat/done-old"],
+            released_at="2026-01-11T10:00:00Z",
+            **old,
+        ),
+        # Адрес забрали; прежнюю папку забравшая назвала другими слэшами и другим регистром букв.
+        "прежняя": open_claim(stand_tree("a"), wave="wave7", stream="1", branch="feat/a", **old),
+        "забравшая": open_claim(
+            stand_tree("b"),
+            wave="wave7",
+            stream="1",
+            branch="feat/b",
+            **{**old, "claimed_at": at(11), **move("c:\\Stand\\Trees\\A\\", 11)},
+        ),
+        # Цепочка переездов.
+        "цепь-1": open_claim(stand_tree("c1"), wave="wave7", stream="2", branch="feat/c1", **old),
+        "цепь-2": open_claim(
+            stand_tree("c2"),
+            wave="wave7",
+            stream="2",
+            branch="feat/c2",
+            **{**old, "claimed_at": at(11), **move(stand_tree("c1"), 11)},
+        ),
+        "цепь-3": open_claim(
+            stand_tree("c3"),
+            wave="wave7",
+            stream="2",
+            branch="feat/c3",
+            **{**old, "claimed_at": at(12), **move(stand_tree("c2"), 12)},
+        ),
+        # Прошлый переезд: `e` забрала адрес у `d` и взялась за другой поток, а адрес забрала `f`.
+        "брошенная": open_claim(stand_tree("d"), wave="wave7", stream="3", branch="feat/d", **old),
+        "ушла-дальше": open_claim(
+            stand_tree("e"),
+            wave="wave7",
+            stream="4",
+            branch="feat/e",
+            **{**old, "claimed_at": at(12)},
+            **{
+                PAST_TAKEOVERS_FIELD: [
+                    {"wave": "wave7", "stream": "3", **move(stand_tree("d"), 11)},
+                ]
+            },
+        ),
+        "последняя": open_claim(
+            stand_tree("f"),
+            wave="wave7",
+            stream="3",
+            branch="feat/f",
+            **{**old, "claimed_at": at(13), **move(stand_tree("e"), 13)},
+        ),
+        # Имена волн и потоков, какие люди пишут на самом деле.
+        "спринт": open_claim(stand_tree("s1"), wave="Спринт Альфа!", stream="П3", **old),
+        "дата": {**open_claim(stand_tree("s2"), wave="2026-08-24", **old), "stream": 5},
+        "план": open_claim(stand_tree("s3"), wave="plans/2026-01-01-wave12-x.md", stream="3B"),
+        # Поля всех родов и знаки, на которых рвётся неосторожная запись в одну строку.
+        "пёстрая": open_claim(
+            stand_tree("s4"),
+            stream="9",
+            state="released",
+            name='кавычка " и косая \\ и конец\n\t строки, }\n{ и \u2028 разрыв',
+            files=["a.py"],
+            nothing=None,
+            no_items=[],
+            yes=True,
+            share=0.5,
+            big=12345678901,
+            inside={"when": "2026-01-10T10:00:00+05:00", "deeper": [{"n": 1}, []]},
+            **old,
+        ),
+    }
+    texts = {name: json.dumps(body, ensure_ascii=False) for name, body in fields.items()}
+    # Комплект пишет заявку с отступами и переводами строк своей системы, а правят её и руками.
+    for name in ("живая", "ушла-дальше"):
+        texts[name] = json.dumps(fields[name], ensure_ascii=False, indent=2)
+    texts["пёстрая"] = json.dumps(fields["пёстрая"], ensure_ascii=False, indent=2).replace(
+        "\n", "\r\n"
+    )
+    texts["дата"] = "\ufeff" + texts["дата"]
+    return texts
+
+
+def in_short(entry: dict[str, str]) -> str:
+    """Решающие поля записи одной строкой, без типов: так их сверяют и глазом."""
+
+    def said(field: str) -> str:
+        texts = re.findall("«([^»]*)»", entry[field])
+        return ", ".join(texts) if texts else entry[field].partition(" ")[2]
+
+    parts = [f"{said('WaveKey')}/{said('StreamKey')}", said("State")]
+    if said("Closed") == "True":
+        parts.append("закрыта")
+    for title, field in (
+        ("носит", "Current"),
+        ("помнит", "Remembered"),
+        ("отзывается", "Keys"),
+        ("отнято", "Silenced"),
+        ("забрала", "TakenBy"),
+        ("адрес ведёт", "AddressLedBy"),
+        ("конец цепи", "AddressChainEnd"),
+    ):
+        if said(field):
+            parts.append(f"{title}: {said(field)}")
+    return "; ".join(parts)
+
+
+# Чем обязана стать каждая заявка сцены, когда рядом живое дерево `live`, а вкладка стоит в `own`.
+KINDS_OF_CLAIM_AS_READ = {
+    "живая": "wave9/1; ведёт; носит: live, live-now; помнит: live-old; "
+    "отзывается: live, live-now, live-old",
+    "своя": "wave9/2; ведёт; носит: own, own-now; помнит: shared-old; отзывается: own, own-now; "
+    "отнято: shared-old",
+    "молчит": "wave9/3; молчит; носит: silent; помнит: shared-old, silent-old; "
+    "отзывается: silent, silent-old; отнято: shared-old",
+    "сдана": "wave8/1; сдан; закрыта; носит: done; помнит: 2026 01:02:03, done-old; "
+    "отнято: done, 2026 01:02:03, done-old",
+    "прежняя": "wave7/1; перенесён; закрыта; носит: a; отнято: a; забрала: забравшая; "
+    "адрес ведёт: забравшая; конец цепи: забравшая",
+    "забравшая": "wave7/1; молчит; носит: b; отзывается: b",
+    "цепь-1": "wave7/2; перенесён; закрыта; носит: c1; отнято: c1; забрала: цепь-2; "
+    "адрес ведёт: цепь-3; конец цепи: цепь-3",
+    "цепь-2": "wave7/2; перенесён; закрыта; носит: c2; отнято: c2; забрала: цепь-3; "
+    "адрес ведёт: цепь-3; конец цепи: цепь-3",
+    "цепь-3": "wave7/2; молчит; носит: c3; отзывается: c3",
+    "брошенная": "wave7/3; перенесён; закрыта; носит: d; отнято: d; забрала: ушла-дальше; "
+    "адрес ведёт: последняя; конец цепи: последняя",
+    "ушла-дальше": "wave7/4; молчит; носит: e; отзывается: e",
+    "последняя": "wave7/3; молчит; носит: f; отзывается: f",
+    "спринт": "спринт-альфа/3; молчит; носит: s1; отзывается: s1",
+    "дата": "2026-08-24/5; молчит; носит: s2; отзывается: s2",
+    "план": "wave12/3b; молчит; носит: s3; отзывается: s3",
+    "пёстрая": "wave9/9; сдан; закрыта; носит: s4; отнято: s4",
+}
+
+
+@needs_pwsh
+def test_the_cached_reading_of_the_registry_equals_the_full_one(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Чтение с кэшем не отличить от полного: каждое поле с типом, порядок записей и строка показа.
+
+    Реестр — по заявке каждого вида. Читают его без кэша, с пустым (это чтение его и заводит) и с
+    готовым; терпимо и строго. На этом равенстве стоит всё: решающие места комплекта не тронуты и
+    получают тот же список, что и прежде. Сверить чтения только между собой мало — одинаково неверный
+    ответ прошёл бы, — поэтому решающие поля записаны ещё и поимённо.
+    """
+    registry = tmp_path / "streams"
+    texts = every_kind_of_claim()
+    for name, text in texts.items():
+        lay_claim(registry, name, text)
+    claim_reader.settle(registry)
+    world = {
+        "trees": [
+            {"path": stand_tree("live"), "branch": "feat/live-now"},
+            {"path": stand_tree("own"), "branch": "feat/own"},
+        ],
+        "root": stand_tree("own"),
+        "own_names": ["own-now", "own"],
+    }
+
+    full = read_without_cache(claim_reader, registry, **world)
+    assert sorted(full.opened) == sorted(texts), "полное чтение открыло не каждую заявку"
+    assert full.names == sorted(texts), "полное чтение потеряло заявку"
+    assert {entry["заявка"]: in_short(entry) for entry in full.picture} == KINDS_OF_CLAIM_AS_READ
+
+    cold = claim_reader.read(registry, rewrite_after=0, **world)
+    assert_same_reading(cold, full, "кэша ещё не было")
+    assert claim_cache(registry).names == sorted(texts), "запомнены не все заявки"
+    for strict in (False, True):
+        warm = claim_reader.read(registry, rewrite_after=0, strict=strict, **world)
+        assert_same_reading(warm, full, f"кэш готов, строгое чтение: {strict}")
+        assert warm.opened == [], f"заявки не менялись, а их открывали: {warm.opened}"
+
+
+@needs_pwsh
+def test_a_changed_an_added_and_a_deleted_claim_are_seen_through_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Правка, новая заявка и удаление видны следующему же чтению, хотя кэш готов и о них не знает.
+
+    Пишет их боковой файл с переносом — так пишет любая вышедшая версия комплекта, и кэша она при
+    этом не касается. Копии прежних версий работают рядом с новой месяцами, и заставить их сообщать о
+    записи некому: увидеть её обязано само чтение, по описи каталога.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 5)
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+
+    lay_claim(registry, "c01", plain_claim(1, state="released", name="сдали"))
+    lay_claim(registry, "c06", plain_claim(6))
+    (registry / "c02.json").unlink()
+    full = read_without_cache(claim_reader, registry)
+    assert full.names == ["c01", "c03", "c04", "c05", "c06"]
+    assert full.of("c01")["Closed"] == "Boolean True", full.of("c01")
+
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "после правки, добавления и удаления")
+    assert sorted(warm.opened) == ["c01", "c06"], (
+        f"открывать следовало только правленую и новую, а открыли {warm.opened}"
+    )
+
+    # Улеглось — запоминаются и они. Прежняя запись правленой заявки и запись удалённой уходят:
+    # оставшись, первая спорила бы с новой, а вторая жила бы в файле вечно.
+    claim_reader.settle(registry, "c01", "c06")
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == full.names, "в кэше остались записи прежнего вида"
+    again = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(again, full, "правленая и новая запомнены")
+    assert again.opened == []
+
+
+@needs_pwsh
+def test_a_claim_rewritten_with_the_same_length_and_time_is_seen(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Новый текст той же длины и с тем же временем записи — всё равно новый текст.
+
+    Перезаписи в один тик часов случаются на деле, а время записи может и вернуться назад: заявку
+    достали из копии. Поэтому сверяют длину, время записи и время создания, и сверяют на РАВЕНСТВО, а
+    не «не новее ли».
+    """
+    registry = tmp_path / "streams"
+    lay_plain_claims(claim_reader, registry, 3)
+    written = float(int(time.time() - 5 * 24 * 3600))
+    path = lay_claim(registry, "c01", plain_claim(1, name="имя А"))
+    claim_reader.date([path], written=written, created=written)
+    claim_reader.read(registry, rewrite_after=0)
+    kept = claim_reader.ask("stamp", path=str(path))
+    assert claim_cache(registry).names == ["c01", "c02", "c03"]
+
+    def rewritten(name: str, written: float, created: float) -> dict[str, Any]:
+        """Переписывает заявку, ставит ей времена и проверяет, что чтение увидело новое имя."""
+        lay_claim(registry, "c01", plain_claim(1, name=name))
+        claim_reader.date([path], written=written, created=created)
+        stamp = claim_reader.ask("stamp", path=str(path))
+        if stamp != kept:
+            # Кэш не переписываем: каждая следующая правка сверяется с той же запомненной записью.
+            got = claim_reader.read(registry)
+            assert got.of("c01")["Record"].count(f"name=String «{name}»") == 1, (
+                f"правка не замечена: было {kept}, стало {stamp}, прочитано {got.of('c01')}"
+            )
+            assert got.opened == ["c01"]
+        return stamp
+
+    longer = rewritten("имя Бб", written, written)
+    assert longer["written"] == kept["written"] and longer["length"] != kept["length"]
+    older = rewritten("имя В", written - 1, written)
+    assert older["length"] == kept["length"] and older["written"] < kept["written"]
+    twin = rewritten("имя Г", written, written + 24 * 3600)
+    assert (twin["length"], twin["written"]) == (kept["length"], kept["written"])
+    if twin == kept:
+        pytest.skip(
+            "время создания здесь не своё (на Linux .NET отдаёт вместо него время записи): файл той "
+            "же длины с тем же временем записи от прежнего не отличить ничем"
+        )
+
+
+@needs_pwsh
+def test_a_claim_written_a_moment_ago_is_read_but_not_kept(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Только что записанную заявку читают, но не запоминают — ни по времени записи, ни по созданию.
+
+    Её могут переписать ещё раз в тот же тик часов с той же длиной, и тогда запомненный прежний текст
+    выглядел бы верным вечно. Запас проверяется подменой: десять суток вместо десяти секунд, — и пять
+    суток назад становятся «только что». Ждать не приходится, а медленная машина на исход не влияет.
+    """
+    registry = tmp_path / "streams"
+    lay_plain_claims(claim_reader, registry, 4)
+    now, day = float(int(time.time())), 24 * 3600
+    old, ahead = now - 20 * day, now + 5 * day
+    times = {
+        "c01": (old, old),
+        "c02": (ahead, old),
+        "c03": (old, ahead),
+        "c04": (now - 5 * day, old),
+    }
+    for name, (written, created) in times.items():
+        claim_reader.date([registry / f"{name}.json"], written=written, created=created)
+    # Где времени создания не поставить, «создана только что» — это просто давняя заявка.
+    stamps = {
+        name: claim_reader.ask("stamp", path=str(registry / f"{name}.json")) for name in times
+    }
+
+    def settled(margin: float) -> list[str]:
+        return [
+            name
+            for name, stamp in stamps.items()
+            if max(stamp["written"], stamp["created"]) <= now - margin
+        ]
+
+    full = read_without_cache(claim_reader, registry)
+    cold = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(cold, full, "часть заявок записана только что")
+    assert claim_cache(registry).names == settled(10), "запомнены не те заявки"
+    assert "c04" in settled(10) and "c02" not in settled(10), "сцена собрана неверно"
+
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "записанные только что читаются заново")
+    assert sorted(warm.opened) == sorted(set(times) - set(settled(10)))
+
+    shutil.rmtree(cache_dir(registry))
+    claim_reader.read(registry, rewrite_after=0, settle_seconds=10 * day)
+    assert claim_cache(registry).names == settled(10 * day), (
+        "запас не действует: запомнена заявка моложе его"
+    )
+    assert "c04" not in settled(10 * day), "сцена собрана неверно"
+
+
+def one_byte_changed(good: bytes) -> bytes:
+    """Одна буква внутри имени ветки: файл по-прежнему разбирается, а ответ по нему неверен."""
+    at = good.index(b"feat/c01-old") + len(b"feat/c01-")
+    return good[:at] + bytes([good[at] ^ 1]) + good[at + 1 :]
+
+
+# Порча → чем становится файл кэша. Пусто — порча не в тексте файла, её устраивает сама проверка.
+CLAIM_CACHE_DAMAGE: dict[str, Any] = {
+    "файла нет": None,
+    "вместо файла каталог": None,
+    "файл занят": None,
+    "сбой посреди чтения": None,
+    "пустой файл": lambda cache, good: b"",
+    "обрезан посередине": lambda cache, good: good[: len(good) // 2],
+    "подменён один байт": lambda cache, good: one_byte_changed(good),
+    "чужая метка": lambda cache, good: good.replace(b"claim cache 1 ", b"claim cache 0 ", 1),
+    "чужой рецепт": lambda cache, good: good.replace(cache.recipe.encode(), b"0" * 16, 1),
+    "записей не столько, сколько обещано": lambda cache, good: cache.text(
+        cache.lines, len(cache.lines) - 1
+    ),
+    "верный отпечаток, но не разобрать": lambda cache, good: cache.text(
+        [*cache.lines[:-1], cache.lines[-1][:-3]]
+    ),
+    "верный отпечаток, но не записи": lambda cache, good: cache.text(["null", "7", '"х"', "[]"]),
+}
+
+
+@needs_pwsh
+@pytest.mark.parametrize("damage", CLAIM_CACHE_DAMAGE)
+def test_a_damaged_cache_is_no_cache(
+    tmp_path: Path, claim_reader: ClaimReader, damage: str
+) -> None:
+    """Что бы ни случилось с файлом кэша, чтение отвечает верно, не срывается и заводит его заново.
+
+    ‼️ Исключение, вышедшее из чтения реестра, сторожа глушат и выходят нулём: испорченный кэш молча
+    выключил бы заслон у всех вкладок. Поэтому любая беда с кэшем, в том числе посреди работы с уже
+    принятой записью, значит одно: кэша нет, читаем всё.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 4)
+    full = read_without_cache(claim_reader, registry, strict=True)
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+    good = cache.path.read_bytes()
+
+    if damage == "файла нет":
+        cache.path.unlink()
+    elif damage == "вместо файла каталог":
+        cache.path.unlink()
+        cache.path.mkdir()
+    elif damage == "файл занят":
+        claim_reader.ask("hold", paths=[str(cache.path)])
+    elif damage != "сбой посреди чтения":
+        broken = CLAIM_CACHE_DAMAGE[damage](cache, good)
+        assert broken != good, "сцена собрана неверно: файл остался прежним"
+        cache.path.write_bytes(broken)
+
+    try:
+        got = claim_reader.read(
+            registry, rewrite_after=0, strict=True, stumble=damage == "сбой посреди чтения"
+        )
+    finally:
+        claim_reader.ask("free")
+    assert_same_reading(got, full, damage)
+    assert set(got.opened) == set(names), f"испорченному кэшу поверили: открыли {got.opened}"
+
+    if damage == "вместо файла каталог":
+        # Пока каталог на месте, завести файл негде; чтение при этом работает.
+        cache.path.rmdir()
+        claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names, "кэш не заведён заново"
+    assert claim_reader.read(registry, rewrite_after=0).opened == []
+
+
+def stored_fields(
+    entry: dict[str, Any], own_text: dict[str, Any], above: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], Any]]:
+    """Каждое хранимое поле записи кэша: путь и значение. Внутрь текста самой заявки не заходим."""
+    for name, value in entry.items():
+        yield (*above, name), value
+        if isinstance(value, dict) and value != own_text:
+            yield from stored_fields(value, own_text, (*above, name))
+
+
+def values_of_another_type(value: object) -> list[object]:
+    """Чем подменить поле, чтобы род значения стал чужим: строка, список строк, признак, объект."""
+    if isinstance(value, bool):
+        return [None, "да"]
+    if isinstance(value, str):
+        return [None, 7, ["х"]]
+    if isinstance(value, list):
+        return [None, "х", [7]]
+    if isinstance(value, dict):
+        return [None, "х", ["х"]]
+    return [7]
+
+
+def with_field(entry: dict[str, Any], path: tuple[str, ...], change: Any) -> dict[str, Any]:
+    """Копия записи, где вместо поля `path` стоит то, что вернёт `change(имя, значение)`."""
+    here, deeper = path[0], path[1:]
+    changed: dict[str, Any] = {}
+    for name, value in entry.items():
+        if name != here:
+            changed[name] = value
+        elif deeper:
+            changed[name] = with_field(value, deeper, change)
+        else:
+            changed.update(change(name, value))
+    return changed
+
+
+def entries_of_another_shape(entry: dict[str, Any], own_text: dict[str, Any]) -> dict[str, Any]:
+    """Все порченые виды одной записи кэша: чем испорчена → сама запись.
+
+    Имена полей берутся из самой записи: какие они, решает библиотека, и новое поле попадает сюда само.
+    """
+    shapes: dict[str, Any] = {"лишнее поле в записи": {**entry, "Лишнее": "х"}}
+    for path, value in stored_fields(entry, own_text):
+        name = ".".join(path)
+        shapes[f"{name}: поля нет"] = with_field(entry, path, lambda key, _: {})
+        shapes[f"{name}: поле названо иначе"] = with_field(
+            entry, path, lambda key, old: {f"{key}2": old}
+        )
+        for other in values_of_another_type(value):
+            said = json.dumps(other, ensure_ascii=False)
+            shapes[f"{name}: вместо значения {said}"] = with_field(
+                entry, path, lambda key, _, other=other: {key: other}
+            )
+        if isinstance(value, dict) and value != own_text:
+            shapes[f"{name}: лишнее поле внутри"] = with_field(
+                entry, path, lambda key, old: {key: {**old, "Лишнее": "х"}}
+            )
+    return shapes
+
+
+@needs_pwsh
+def test_a_cached_entry_of_another_shape_is_no_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Запись с недостающим, лишним, переименованным полем или с чужим родом значения — кэша нет.
+
+    ‼️ Самая тихая из бед кэша. Метка, рецепт и отпечаток верны, а оболочка на недостающем поле не
+    срывается — отвечает пустотой: сданная заявка без признака закрытости читалась как открытая,
+    заявка без волны не занимала номера. Ошибки не было ни в одном случае, был неверный ответ. Ловить
+    тут нечего, поэтому вид записи проверяют до того, как ей поверить, и у КАЖДОЙ записи: портится
+    здесь последняя.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 2, first=2)
+    full = read_without_cache(claim_reader, registry)
+    assert full.of("c03")["Closed"] == "Boolean True", "сцена собрана неверно: c03 не сдана"
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+    entries = dict(cache.entries)
+
+    # Первым подкладываем файл, пересобранный без порчи: ему обязаны поверить. Иначе отказ от всех
+    # остальных говорил бы не о виде записи, а о том, что стенд не умеет собрать годный файл.
+    files = {
+        "порчи нет": cache.text([json.dumps(one, ensure_ascii=False) for one in entries.values()])
+    }
+    seen: set[frozenset[tuple[str, ...]]] = set()
+    for name in reversed(names):
+        own_text = json.loads((registry / f"{name}.json").read_text(encoding="utf-8"))
+        fields = frozenset(path for path, _ in stored_fields(entries[name], own_text))
+        if fields in seen:
+            continue
+        seen.add(fields)
+        for harm, broken in entries_of_another_shape(entries[name], own_text).items():
+            whole = [one for other, one in entries.items() if other != name]
+            files[f"{name}, {harm}"] = cache.text(
+                [json.dumps(one, ensure_ascii=False) for one in [*whole, broken]]
+            )
+    rounds = []
+    for number, content in enumerate(files.values()):
+        file = tmp_path / f"cache-{number:03}.txt"
+        file.write_bytes(content)
+        rounds.append({"put": str(file)})
+    readings = claim_reader.read_rounds(
+        registry, rewrite_after=0, cache=str(cache.path), rounds=rounds
+    )
+
+    untouched, *damaged = readings
+    assert_same_reading(untouched, full, "порчи нет")
+    assert untouched.opened == [], "годному файлу не поверили — остальное ничего не говорит о порче"
+    assert len(damaged) > 10, f"хранимых полей подозрительно мало: {list(files)}"
+    faults = []
+    for (harm, put), got in zip(list(files.items())[1:], damaged):
+        if got.refusal or got.picture != full.picture:
+            faults.append(f"{harm}: ОТВЕТ ДРУГОЙ {got.refusal}")
+        elif sorted(got.opened) != names:
+            faults.append(f"{harm}: записи поверили, открыли только {got.opened}")
+        elif got.head.encode("ascii") == put.partition(b"\n")[0]:
+            faults.append(f"{harm}: порченый файл остался на месте")
+    assert not faults, "кэшу чужого вида поверили:\n" + "\n".join(faults)
+
+
+def library_with_a_note_in(text: str, function: str) -> str:
+    """Текст библиотеки с одной лишней строкой примечания в конце названной функции."""
+    start = text.index(f"function {function} {{")
+    end = text.index("\n}", start)
+    return text[:end] + "\n    # правка стенда" + text[end:]
+
+
+@needs_pwsh
+def test_any_edit_of_the_library_starts_its_own_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Любая правка библиотеки, даже примечания, заводит свой файл кэша, а прежнему она не верит.
+
+    Правили бы список «функций, от которых зависит хранимое», — однажды забыли бы дописать: новая
+    версия откажет заявке, которую прежняя принимала, а кэш прежней ответит «принята». Поэтому рецепт —
+    отпечаток всего ЗАГРУЖЕННОГО текста. Не пути: копия комплекта у каждого рабочего дерева своя, и
+    одинаковые обязаны делить один кэш. И не файла на диске: обновление заменяет его под уже
+    работающим сторожем, и тот положил бы записи прежнего вида под именем нового.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    ours, twin = tmp_path / "kit" / "lib", tmp_path / "copy-of-kit" / "lib"
+    for folder in (ours, twin):
+        shutil.copytree(COORDINATION_DIR / "lib", folder)
+    library = twin / "wave-board-lib.ps1"
+    text = library.read_bytes().decode("utf-8")
+
+    def files() -> set[str]:
+        return {path.name for path in cache_dir(registry).glob("*")}
+
+    claim_reader.read(registry, rewrite_after=0, lib=str(ours / library.name))
+    assert claim_cache(registry).names == names
+    same = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+    assert same.opened == [], (
+        "та же библиотека в другой папке кэша не узнала — рецепт зависит от пути"
+    )
+
+    known = files()
+    for function in ("Read-ClaimRecord", "Get-ClaimState", "Format-ClaimLine"):
+        library.write_bytes(library_with_a_note_in(text, function).encode("utf-8"))
+        got = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+        assert sorted(got.opened) == names, (
+            f"после правки {function} поверили кэшу прежней библиотеки: открыли {got.opened}"
+        )
+        assert len(files() - known) == 1, f"правка {function} не дала своего файла кэша"
+        known = files()
+
+    other = text + "\nfunction Get-WaveKey { param([string]$Raw) return 'иная-волна' }\n"
+    library.write_bytes(other.encode("utf-8"))
+    got = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+    assert {entry["WaveKey"] for entry in got.picture} == {"String «иная-волна»"}, (
+        "новая библиотека ответила ключами, которые посчитала прежняя"
+    )
+
+    # Файл библиотеки сменили, когда старый текст уже загружен: кэш по-прежнему его.
+    known = files()
+    update = tmp_path / "update.ps1"
+    update.write_bytes((text + "\n# следующая версия\n").encode("utf-8"))
+    caught = claim_reader.read(
+        registry, rewrite_after=0, lib=str(ours / library.name), swap=str(update)
+    )
+    assert caught.opened == [], "рецепт взят с диска, а не у загруженного кода"
+    assert files() == known, "загруженный старый код завёл кэш под именем новой библиотеки"
+
+
+def thaw(registry: Path, snapshot: Path) -> None:
+    """Возвращает каталог кэша к тому, что лежало на диске в миг снимка."""
+    shutil.rmtree(cache_dir(registry), ignore_errors=True)
+    shutil.copytree(snapshot, cache_dir(registry))
+
+
+@needs_pwsh
+def test_a_killed_reading_leaves_a_cache_and_the_next_opens_only_the_rest(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Чтение, убитое на полпути, не пропало: следующее открывает только остаток, и цепочка сходится.
+
+    Полное чтение стоит дороже предела времени сторожа — ради этого кэш и заводится. Сохраняйся он
+    только в конце, оборванное чтение не оставляло бы ничего, следующее обрывалось бы на том же месте,
+    и так до первой спокойной минуты: сторожа молчат как раз тогда, когда нужны.
+
+    Первое чтение убивают по-настоящему, на седьмой заявке. Второе «обрывается» снимком каталога кэша
+    в тот же миг: на диске лежит то же самое, а лишнего запуска оболочки нет.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 16)
+    full = read_without_cache(claim_reader, registry)
+    pace = {"rewrite_after": 2, "save_seconds": 0}
+
+    claim_reader.send("read", **claim_reader.reading(registry, at=7, deed="kill", **pace))
+    assert claim_reader.answer() is None, "чтение не убито — остальное ничего не говорит"
+    first = claim_cache(registry).names
+    assert 3 <= len(first) <= 6, f"из шести прочитанных отложено {len(first)}: {first}"
+
+    snapshot = tmp_path / "snapshot"
+    second = claim_reader.read(registry, at=7, deed="snapshot", aside=str(snapshot), **pace)
+    assert_same_reading(second, full, "чтение поверх отложенного")
+    assert sorted(second.opened) == sorted(set(names) - set(first)), (
+        f"отложено {first}, а открывали {second.opened}"
+    )
+    thaw(registry, snapshot)
+    saved = claim_cache(registry).names
+    assert set(first) < set(saved), f"второе чтение растеряло отложенное первым: {first} → {saved}"
+    assert len(saved) >= len(first) + 3, f"второе чтение отложило мало: {first} → {saved}"
+
+    third, last = claim_reader.read_rounds(registry, rounds=[{}, {}], **pace)
+    assert_same_reading(third, full, "чтение, дошедшее до конца")
+    assert sorted(third.opened) == sorted(set(names) - set(saved))
+    assert_same_reading(last, full, "после цепочки оборванных чтений")
+    assert len(last.opened) <= 2, f"цепочка не сошлась к полному кэшу: открыли {last.opened}"
+
+
+@needs_pwsh
+def test_progress_is_saved_by_the_clock_and_never_over_a_fuller_file(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Отложить сделанное — не значит писать файл то и дело и не значит затереть работу соседа.
+
+    Время от прошлого сохранения не вышло — файла нет вовсе, пока чтение не кончилось. Вышло, а сосед
+    тем временем положил файл полнее нашего, — его не трогают до конца чтения. Положил беднее — свой
+    откладывают поверх.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 12)
+    pace = {"rewrite_after": 2, "save_seconds": 0, "watch": True}
+
+    patient = claim_reader.read(registry, **{**pace, "save_seconds": 3600})
+    cache = claim_cache(registry)
+    assert cache.names == names, "дочитавшее чтение сохранило не всё"
+    assert patient.on_disk == [-1] * 12, (
+        f"срок не вышел, а файл кэша писали посреди чтения: {patient.on_disk}"
+    )
+
+    fuller, poorer = tmp_path / "fuller.txt", tmp_path / "poorer.txt"
+    fuller.write_bytes(cache.path.read_bytes())
+    poorer.write_bytes(cache.text(cache.lines[-1:]))
+
+    def with_a_neighbour(file: Path) -> list[int]:
+        """Сколько записей лежало на диске при каждом открытии начиная со второго: тогда и подложили."""
+        shutil.rmtree(cache_dir(registry))
+        got = claim_reader.read(
+            registry, at=2, deed="neighbour", aside=str(file), cache=str(cache.path), **pace
+        )
+        assert len(got.opened) == 12, f"кэша в начале чтения не было, а открыли {got.opened}"
+        # Хвост, которого меньше порога, вправе остаться несохранённым.
+        assert len(claim_cache(registry).names) >= 10, "дочитавшее чтение сохранило не всё"
+        return got.on_disk[1:]
+
+    beside_fuller = with_a_neighbour(fuller)
+    assert set(beside_fuller) == {12}, (
+        f"отложенное легло поверх более полного файла соседа: {beside_fuller}"
+    )
+    beside_poorer = with_a_neighbour(poorer)
+    assert beside_poorer[0] == 1, "сцена собрана неверно: соседский файл не лёг"
+    assert beside_poorer[-1] >= 8, (
+        f"файл соседа беднее нашего, а сделанное не отложено: {beside_poorer}"
+    )
+
+
+@needs_pwsh
+@pytest.mark.parametrize("changed", ["все", "каждая вторая"])
+def test_a_stale_cache_neither_blocks_the_progress_nor_loses_what_is_still_valid(
+    tmp_path: Path, claim_reader: ClaimReader, changed: str
+) -> None:
+    """Кэш, устаревший разом, чтению не помеха, а годное в нём сделанным наполовину не затирают.
+
+    У заявок сменились времена — реестр перенесли или достали из копии. Записей в устаревшем файле
+    больше, чем успело прочитать оборванное чтение; уступай оно «более полному» — не откладывалось бы
+    ничего и никогда. А если устарела половина, вторая половина годна по-прежнему, даже та, до которой
+    чтение ещё не дошло: затри её — и следующее открывало бы то, что не менялось.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 16)
+    pace = {"rewrite_after": 2, "save_seconds": 0}
+    full = claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+    stale = names if changed == "все" else names[::2]
+    claim_reader.settle(registry, *stale, days=2)
+
+    snapshot = tmp_path / "snapshot"
+    broken_off = claim_reader.read(registry, at=7, deed="snapshot", aside=str(snapshot), **pace)
+    assert_same_reading(broken_off, full, "кэш устарел")
+    assert sorted(broken_off.opened) == stale, f"открыли {broken_off.opened}"
+    read_by_then = broken_off.opened[:6]
+
+    thaw(registry, snapshot)
+    after = claim_reader.read(registry, **pace)
+    assert_same_reading(after, full, "после оборванного чтения")
+    assert set(after.opened) <= set(stale), (
+        f"сделанное наполовину затёрло годные записи: {sorted(set(after.opened) - set(stale))}"
+    )
+    done = set(read_by_then) - set(after.opened)
+    assert len(done) >= 3, f"до обрыва прочитано {read_by_then}, а заново открыли {after.opened}"
+
+
+@needs_pwsh
+def test_a_broken_empty_or_busy_claim_refuses_the_strict_reader_through_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Строгий читатель отказывает из-за непрочитанной заявки теми же словами, хотя кэш готов.
+
+    По реестру без такой заявки выбрали бы занятый номер — ради этого отказ и заведён. Кэш не вправе
+    ни проглотить его вместе со своими неудачами, ни ответить прежним текстом заявки, которую с тех
+    пор испортили. Терпимый читатель, как и прежде, идёт дальше без неё.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+
+    scenes = {
+        "обрывок": ("c07", '{"wave": "wave9", '),
+        "пустая": ("c07", ""),
+        "занятая": ("c07", plain_claim(7)),
+        "испорчена та, что в кэше": ("c01", '{"wave": "wave9", '),
+    }
+    for scene, (name, text) in scenes.items():
+        path = lay_claim(registry, name, text)
+        claim_reader.settle(registry, name, days=1)
+        if scene == "занятая":
+            claim_reader.ask("hold", paths=[str(path)])
+        try:
+            for strict in (True, False):
+                asked = {"strict": strict, "patience_ms": 0}
+                full = read_without_cache(claim_reader, registry, **asked)
+                got = claim_reader.read(registry, rewrite_after=0, **asked)
+                assert_same_reading(got, full, f"{scene}, строгое чтение: {strict}")
+                assert got.opened == [name], f"{scene}: открывали {got.opened}"
+                if strict:
+                    assert str(path) in got.refusal, f"{scene}: отказ не назвал файла"
+                else:
+                    assert got.refusal == "" and got.names == sorted(set(names) - {name})
+        finally:
+            claim_reader.ask("free")
+        path.unlink()
+
+
+@needs_pwsh
+def test_a_claim_only_the_shell_can_parse_is_never_kept(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Заявка с примечанием, лишней запятой и прочими вольностями читается, но не запоминается.
+
+    Разбор оболочки прощает больше, чем позволяет JSON, а в файле кэша текст заявки ложится в одну
+    строку: примечание «до конца строки» съело бы всё, что за ним. Такая заявка — правленная руками —
+    открывается каждый раз. Туда же заявка-ссылка: опись каталога говорит о самой ссылке, и правку того
+    файла, на который она ведёт, по описи не увидеть.
+    """
+    registry = tmp_path / "streams"
+    plain = lay_plain_claims(claim_reader, registry, 1)
+    strict_text = {number: plain_claim(number) for number in range(2, 7)}
+    loose = {
+        "c02": strict_text[2].replace("\n", "\n  // правлено руками\n", 1),
+        "c03": strict_text[3][:-2] + ",\n}",
+        "c04": f"[{strict_text[4]}]",
+        "c05": strict_text[5].replace('"feat/c05"', "'feat/c05'"),
+    }
+    for name, text in loose.items():
+        lay_claim(registry, name, text)
+    claim_reader.settle(registry)
+    # Ссылке давнего времени не поставить на всех системах, поэтому запас здесь отодвинут в будущее:
+    # по времени годится любая заявка, и остаётся только то, что она ссылка.
+    pace = {"rewrite_after": 0, "settle_seconds": -3600}
+    behind = tmp_path / "behind-the-link.json"
+    behind.write_text(strict_text[6], encoding="utf-8")
+    try:
+        (registry / "c06.json").symlink_to(behind)
+        linked = ["c06"]
+    except OSError:
+        linked = []  # Без прав на ссылки остаётся всё остальное; на Linux они есть всегда.
+
+    full = read_without_cache(claim_reader, registry)
+    assert full.names == sorted([*plain, *loose, *linked]), "оболочка разобрала не все заявки"
+    cold = claim_reader.read(registry, **pace)
+    assert_same_reading(cold, full, "вольности JSON, кэша нет")
+    assert claim_cache(registry).names == plain, "запомнена заявка, чей текст не строгий JSON"
+    before = claim_cache(registry).path.read_bytes()
+
+    if linked:
+        behind.write_text(plain_claim(6, name="за ссылкой"), encoding="utf-8")
+        full = read_without_cache(claim_reader, registry)
+        assert "за ссылкой" in full.of("c06")["Record"], "сцена собрана неверно"
+    warm = claim_reader.read(registry, **pace)
+    assert_same_reading(warm, full, "вольности JSON, кэш готов")
+    assert sorted(warm.opened) == sorted([*loose, *linked])
+    assert claim_cache(registry).path.read_bytes() == before, (
+        "файл переписан, хотя запоминать было нечего — и так на каждом чтении"
+    )
+
+
+@needs_pwsh
+def test_several_processes_read_and_rewrite_the_cache_at_once(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Несколько вкладок читают и переписывают кэш разом — каждая получает полный верный список.
+
+    Замка у кэша нет намеренно: пишут рядом и переносят на место, поэтому читатель видит прежний файл
+    или новый, но не половину. Здесь три процесса, у каждого шесть чтений подряд; перед каждым вторым
+    кэш удаляют, так что писать приходится постоянно. После них в каталоге не должно остаться ничего,
+    кроме самого кэша.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 8)
+    full = read_without_cache(claim_reader, registry)
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+
+    others = [ClaimReader(tmp_path / f"reader-{number}") for number in (1, 2)]
+    try:
+        # Сперва поднимаем оболочки, потом просим всех разом: иначе первая кончит, пока вторая
+        # запускается, и никто никому не помешает.
+        for reader in others:
+            reader.ask("free")
+        crowd = [claim_reader, *others]
+        for reader in crowd:
+            asked = reader.reading(
+                registry,
+                strict=True,
+                rewrite_after=0,
+                save_seconds=0,
+                cache=str(cache.path),
+                rounds=[{"drop": number % 2 == 0} for number in range(6)],
+            )
+            reader.send("read", **asked)
+        answers = [reader.answer() for reader in crowd]
+    finally:
+        for reader in others:
+            reader.close()
+
+    readings = [Reading(**one) for said in answers if said for one in said["readings"]]
+    assert len(readings) == 18, "одна из оболочек не дошла до конца"
+    for got in readings:
+        assert_same_reading(got, full, "чтение наперегонки")
+    assert any(len(got.opened) < len(names) for got in readings), (
+        "кэшем не воспользовался никто — о чтении наперегонки сцена ничего не говорит"
+    )
+    left = {path.name for path in cache_dir(registry).iterdir()}
+    assert left <= {cache.path.name}, f"после чтения наперегонки остались {left}"
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_reader.read(registry, rewrite_after=0).opened == []
+
+
+@needs_pwsh
+def test_the_clock_and_the_worktrees_are_never_taken_from_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Заявка не менялась, а ответ о ней обязан измениться: время идёт, деревья заводят и убирают.
+
+    Открытая заявка замолкает сама, без единой записи в файл, а нынешняя ветка рабочего дерева — имя
+    потока, по которому ему шлют находки. Запомни их кэш — и закрытая вкладка числилась бы живой, а
+    ушедшее вместе с деревом имя отнимало бы находки у того, кто носит его теперь. Кэш заводит здесь
+    чтение, при котором деревья ЕСТЬ: имена от git лежали у него под рукой.
+    """
+    registry = tmp_path / "streams"
+    for number, name in enumerate(("clock", "tree", "own", "bare"), start=1):
+        fields = open_claim(
+            stand_tree(name),
+            stream=str(number),
+            branch=f"feat/{name}",
+            former_branches=[f"feat/{name}-now", f"feat/{name}-old"],
+            claimed_at=hours_ago(48),
+            seen_at=hours_ago(6),
+        )
+        lay_claim(registry, name, json.dumps(fields))
+    claim_reader.settle(registry)
+
+    def world(**trees: str) -> dict[str, object]:
+        return {
+            "trees": [
+                {"path": stand_tree(name), "branch": branch} for name, branch in trees.items()
+            ]
+        }
+
+    here = {"root": stand_tree("own"), "own_names": ["own", "own-from-git"]}
+    with_trees = {**world(tree="feat/tree-now", bare="feat/bare-from-git"), **here}
+    cold = claim_reader.read(registry, rewrite_after=0, **with_trees)
+    assert cold.of("tree")["Remembered"] == "Object[][String «tree-old»]", cold.of("tree")
+    assert "bare-from-git" in cold.of("bare")["Current"], cold.of("bare")
+    assert "own-from-git" in cold.of("own")["Current"], cold.of("own")
+    text = claim_cache(registry).path.read_text(encoding="utf-8")
+    for name in ("bare-from-git", "own-from-git"):
+        assert name not in text, f"имя, пришедшее от git, легло в кэш: {name}"
+
+    scenes: dict[str, dict[str, object]] = {
+        "деревья на месте": with_trees,
+        "деревьев не стало": world(),
+        "дерево на другой ветке": world(tree="feat/tree-later"),
+        "прошло время": {**world(), "alive_hours": 3},
+    }
+    seen = {}
+    for scene, stand in scenes.items():
+        full = read_without_cache(claim_reader, registry, **stand)
+        got = claim_reader.read(registry, rewrite_after=0, **stand)
+        assert_same_reading(got, full, scene)
+        assert got.opened == [], f"{scene}: заявки не менялись, а открывали {got.opened}"
+        seen[scene] = got
+    # Сцены и вправду разные — иначе равенство выше ничего не говорит.
+    gone = seen["деревьев не стало"]
+    assert gone.of("tree")["Current"] == "Object[][String «tree»]"
+    assert gone.of("tree")["Remembered"] == "Object[][String «tree-now», String «tree-old»]"
+    assert "tree-later" in seen["дерево на другой ветке"].of("tree")["Current"]
+    assert gone.of("clock")["State"] == "String «ведёт»"
+    assert seen["прошло время"].of("clock")["State"] == "String «молчит»"
+
+
+@needs_pwsh
+def test_a_small_registry_has_no_cache_and_deleting_it_changes_nothing(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """До тридцати двух заявок кэша нет вовсе, а удалить его можно когда угодно — ответ тот же.
+
+    Числа здесь настоящие, без подмен. Тридцать третья в счёт не идёт, пока запомнить её нельзя: иначе
+    реестр с одной правленной руками заявкой переписывал бы файл зря. И мелкая правка файла не
+    переписывает: дешевле открыть заявку ещё раз, чем писать всё заново на каждом ходу каждой вкладки.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 32)
+    lay_claim(registry, "by-hand", "// правлено руками\n" + plain_claim(40))
+    claim_reader.settle(registry, "by-hand")
+    small = claim_reader.read(registry)
+    assert small.names == sorted([*names, "by-hand"])
+    assert not cache_dir(registry).exists(), "кэш заведён реестру, которому он не нужен"
+
+    names += lay_plain_claims(claim_reader, registry, 1, first=33)
+    full = claim_reader.read(registry)
+    assert claim_cache(registry).names == names
+    before = claim_cache(registry).path.read_bytes()
+
+    lay_claim(registry, "c01", plain_claim(1))
+    claim_reader.settle(registry, "c01", days=2)
+    warm = claim_reader.read(registry)
+    assert_same_reading(warm, full, "кэш готов")
+    assert sorted(warm.opened) == ["by-hand", "c01"]
+    assert claim_cache(registry).path.read_bytes() == before, "файл переписан ради одной заявки"
+
+    shutil.rmtree(cache_dir(registry))
+    again = claim_reader.read(registry)
+    assert_same_reading(again, full, "каталог кэша удалили")
+    assert claim_cache(registry).names == names
+
+
+@needs_pwsh
+def test_unchanged_claims_are_not_opened_at_all(tmp_path: Path, claim_reader: ClaimReader) -> None:
+    """С готовым кэшем неизменённые заявки не открывают вовсе — хоть все их держи кто-то другой.
+
+    Открытие и есть цена: на тысяче файлов оно съедает предел времени сторожа, а с антивирусом —
+    многократно. Счётчик видит только чтение через `Read-ClaimRecord`, поэтому все файлы реестра ещё и
+    заняты намертво: каким путём их ни открывай, строгий читатель отказал бы. Прежде занятый сосед
+    останавливал выбор номера или пропадал из списка — неизменённый он теперь честно отвечает из кэша.
+
+    Реестр — пары переездов, у пяти заявок живые деревья: дорогие проходы чтения тоже при деле.
+    """
+    registry = tmp_path / "streams"
+
+    def paired_claim(number: int, **extra: object) -> str:
+        """Заявки идут парами на один адрес: чётная забрала его у нечётной."""
+        if number % 2 == 0:
+            extra[TAKEN_FROM_FIELD] = stand_tree(f"c{number - 1:02}")
+            extra[TAKEN_AT_FIELD] = "2026-01-10T11:00:00"
+        return plain_claim(number, stream=str((number + 1) // 2), state="open", **extra)
+
+    names = [f"c{number:02}" for number in range(1, 21)]
+    for number, name in enumerate(names, start=1):
+        lay_claim(registry, name, paired_claim(number))
+    claim_reader.settle(registry)
+    world = {
+        "trees": [{"path": stand_tree(name), "branch": f"feat/{name}-now"} for name in names[:5]],
+        "strict": True,
+        "patience_ms": 0,
+        "rewrite_after": 0,
+    }
+    cold = claim_reader.read(registry, **world)
+    assert sorted(cold.opened) == names
+    assert cold.of("c01")["TakenBy"] == "запись c02", "сцена собрана неверно: переезд не сработал"
+    assert cold.carried == len(names), (
+        f"носимые имена вычислены раз: {cold.carried} на {len(names)} прочитанных заявок"
+    )
+    assert claim_cache(registry).names == names
+
+    claim_reader.ask("hold", paths=[str(registry / f"{name}.json") for name in names])
+    try:
+        warm = claim_reader.read(registry, **world)
+    finally:
+        claim_reader.ask("free")
+    assert_same_reading(warm, cold, "все заявки заняты, кэш готов")
+    assert warm.opened == [], f"заявки не менялись, а их открывали: {warm.opened}"
+    assert warm.carried <= 5, (
+        f"имена от git нужны пяти заявкам с живым деревом, а вычисляли их раз: {warm.carried}"
+    )
+
+    lay_claim(registry, "c20", paired_claim(20, name="правлена"))
+    changed = claim_reader.read(registry, **world)
+    assert changed.opened == ["c20"], f"правлена одна заявка, а открывали {changed.opened}"
+
+
+def put_cache_file(folder: Path, name: str, text: str, days: float) -> Path:
+    """Файл в каталоге кэша, которого не касались столько суток."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(text, encoding="utf-8")
+    age(path, days * 24 * 3600)
+    return path
+
+
+def unused_cache(recipe: str) -> str:
+    """Кэш другой версии библиотеки: без записей, но с настоящей первой строкой."""
+    return f"{CLAIM_CACHE_MARK} 1 {recipe} 0 {hashlib.sha256(b'').hexdigest()}\n"
+
+
+@needs_pwsh
+def test_the_cache_cleanup_removes_only_its_own_old_files(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Кэш, которым месяц не пользовались, убирают; чужое, свежее и сам реестр не трогают.
+
+    Удаление необратимо, а README обещает для этого каталога: удаляется только опознанное по
+    содержимому. Поэтому похожего имени мало — первая строка обязана быть меткой. Остаток записи,
+    оборванной между «написал рядом» и «перенёс», метки не несёт и узнаётся по точному виду имени.
+    Заявкам здесь больше года: возраст — не повод удалить ни одной.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    claim_reader.settle(registry, days=400)
+    folder = cache_dir(registry)
+    old = "00112233aabbccdd"
+    doomed = [
+        put_cache_file(folder, f"claims-{old}.txt", unused_cache(old), days=40),
+        put_cache_file(folder, f"claims-{old}.txt.tmp-4321", "обрывок", days=40),
+    ]
+    spared = [
+        put_cache_file(folder, "claims-44556677.txt", "список чужой программы", days=400),
+        put_cache_file(folder, "claims-ffeeddccbbaa0099.txt", "имя наше, метки нет", days=400),
+        put_cache_file(folder, "claims-notes.tmp-old", "чужой временный", days=400),
+        put_cache_file(folder, "notes.txt", "заметки", days=400),
+        # Копия комплекта другой версии пользуется своим кэшем и сейчас.
+        put_cache_file(folder, "claims-8899aabbccddeeff.txt", unused_cache("8899aabbccddeeff"), 20),
+        # Возможно, пишут прямо сейчас.
+        put_cache_file(folder, f"claims-{old}.txt.tmp-99", "обрывок", days=0.001),
+    ]
+    claims = every_entry(registry)
+
+    got = claim_reader.read(registry, rewrite_after=0)
+    assert got.names == names, "в список заявок попало содержимое каталога кэша"
+    fresh = set(folder.iterdir()) - set(doomed) - set(spared)
+    assert len(fresh) == 1, f"кэша заявок нет: чтение оставило в его каталоге {fresh}"
+    for path in spared:
+        assert path.exists(), f"чистка удалила {path.name} — удаление необратимо"
+    for path in doomed:
+        assert not path.exists(), f"свой старый файл {path.name} остался после чистки"
+    assert every_entry(registry) == claims, "чтение изменило сам реестр"
+
+
+@needs_pwsh
+def test_the_cache_cleanup_never_enters_a_folder_that_is_a_link(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Каталог кэша оказался ссылкой или соединением папок — чистки нет вовсе.
+
+    За ссылкой может лежать что угодно. Что такой же файл в обычном каталоге удаляется, говорит
+    проверка выше: без неё тишина здесь ничего бы не значила.
+    """
+    registry = tmp_path / "по-ссылке" / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    far = tmp_path / "где-то-далеко"
+    recipe = "00112233aabbccdd"
+    behind = put_cache_file(far, f"claims-{recipe}.txt", unused_cache(recipe), days=40)
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(far), str(cache_dir(registry)))
+        else:
+            os.symlink(far, cache_dir(registry), target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"ссылку на каталог здесь не завести: {error}")
+
+    got = claim_reader.read(registry, rewrite_after=0)
+    assert got.names == names and got.refusal == ""
+    assert behind.exists(), "чистка зашла за ссылку и удалила файл в чужом каталоге"
+
+
+@needs_pwsh
+def test_the_numbers_of_the_cache_are_the_agreed_ones(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Числа кэша — договорённые, и каждое живёт в своей функции: её подменяют проверки выше.
+
+    Пропади функция или смени имя — подмена молча перестала бы действовать, и проверки, которые на ней
+    стоят, говорили бы не о том.
+    """
+    said = claim_reader.ask("read", **claim_reader.reading(tmp_path / "streams"))
+    assert said["numbers"] == CLAIM_CACHE_NUMBERS
 
 
 # ─── Вне проекта, которому он служит, сторож не делает ничего ────────────────────────────────────
