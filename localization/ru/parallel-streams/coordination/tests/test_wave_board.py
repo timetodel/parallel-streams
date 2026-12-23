@@ -36,7 +36,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12637,6 +12637,172 @@ def test_the_numbers_of_the_cache_are_the_agreed_ones(
     """
     said = claim_reader.ask("read", **claim_reader.reading(tmp_path / "streams"))
     assert said["numbers"] == CLAIM_CACHE_NUMBERS
+
+
+# Дальше запускают самих сторожей. Всё выше спрашивает `Get-Claims`, а заслон пропадает не в ней:
+# исключение, вышедшее из неё, сторож глушит и выходит нулём, и снаружи это неотличимо от «сказать
+# нечего». Поэтому сторожа ставят туда, где он ОБЯЗАН заговорить, и сверяют сказанное: код возврата у
+# онемевшего сторожа тот же самый.
+
+
+def lay_claims_the_hooks_judge_by(reader: ClaimReader, registry: Path) -> str:
+    """Давно записанный реестр, которому положен кэш; возвращает имя заявки, решающей обе сцены.
+
+    Решает сданная заявка: поток никто не ведёт, и его ветка свободна. Прочти её открытой — и оба
+    сторожа ответят иначе. Рядом с ней живой сосед с тем же файлом, остальные — для числа.
+
+    ‼️ Заявок ровно на одну больше порога. Чтение, которое затянулось, откладывает сделанное, едва
+    порог перейдён, а остаток меньше порога уже не дописывает: будь заявок больше, на занятой машине
+    кэш вышел бы неполным.
+    """
+    count = CLAIM_CACHE_NUMBERS["Get-ClaimCacheRewriteCount"] + 1
+    neighbour, released = f"c{count - 1:02}", f"c{count:02}"
+    lay_plain_claims(reader, registry, count - 2)
+    busy = {"state": "open", "seen_at": hours_ago(1), "files": ["src/pipe.py"]}
+    lay_claim(registry, neighbour, plain_claim(count - 1, name="Витрины", **busy))
+    gone = {"state": "released", "session_id": "sess-tab", "branch": "feat/search"}
+    lay_claim(registry, released, plain_claim(count, **gone))
+    reader.settle(registry, neighbour, released)
+    return released
+
+
+def without_the_closed_mark(cache: ClaimCache, registry: Path, claim: str) -> bytes:
+    """Кэш с верным отпечатком, где в записи этой заявки нет поля, говорящего, что она закрыта.
+
+    Поле узнаём по значению, а не по имени: имена полей решает библиотека.
+    """
+    entries = dict(cache.entries)
+    own_text = json.loads((registry / f"{claim}.json").read_text(encoding="utf-8"))
+    marks = [path for path, value in stored_fields(entries[claim], own_text) if value is True]
+    assert marks, f"сцена собрана неверно: по записи не видно, что заявка сдана: {entries[claim]}"
+    for path in marks:
+        entries[claim] = with_field(entries[claim], path, lambda key, _: {})
+    return cache.text([json.dumps(one, ensure_ascii=False) for one in entries.values()])
+
+
+def assert_the_hook_speaks_with_any_cache(
+    reader: ClaimReader, registry: Path, decisive: str, speak: Callable[[], str], *expected: str
+) -> None:
+    """Сторож говорит слово в слово одно и то же: кэша ещё нет, кэш готов, кэш испорчен.
+
+    Что кэш при этом и вправду в деле, видно каждый раз. Первый запуск его завёл. На втором все
+    запомненные заявки заняты намертво: читай их сторож из файлов, он бы промолчал или сказал не всё.
+    После порчи файл заведён заново — значит, его открыли и не поверили.
+
+    Порчи две, обе с верным отпечатком: по нему подделки не узнать, и дело доходит до опасных мест. На
+    первой срывается разбор. На второй не срывается ничего — сданная заявка просто читается открытой.
+    """
+    cold = speak()
+    for words in expected:
+        assert words in cold, f"кэша ещё нет, а сторож не сказал «{words}»: {cold!r}"
+    cache = claim_cache(registry)
+    count = CLAIM_CACHE_NUMBERS["Get-ClaimCacheRewriteCount"] + 1
+    assert cache.names == [f"c{number:02}" for number in range(1, count + 1)]
+    unparsable = CLAIM_CACHE_DAMAGE["верный отпечаток, но не разобрать"]
+    damaged = {
+        "не разобрать": unparsable(cache, cache.path.read_bytes()),
+        "нет признака закрытости": without_the_closed_mark(cache, registry, decisive),
+    }
+
+    reader.ask("hold", paths=[str(registry / f"{name}.json") for name in cache.names])
+    try:
+        warm = speak()
+    finally:
+        reader.ask("free")
+    assert warm == cold, f"кэш готов, а сторож сказал другое: {warm!r}"
+
+    for harm, broken in damaged.items():
+        cache.path.write_bytes(broken)
+        said = speak()
+        assert said == cold, f"кэш испорчен ({harm}), а сторож сказал другое: {said!r}"
+        assert claim_cache(registry).path.read_bytes() != broken, (
+            f"кэш испорчен ({harm}), а файл остался на месте — ему поверили"
+        )
+
+
+@needs_pwsh
+@needs_git
+def test_the_commit_guard_refuses_whatever_the_cache_is(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Сторож фиксации отказывает с любым кэшем: его поломка — это фиксация, прошедшая без спроса.
+
+    Субагент фиксирует работу, а поток его вкладки сдан. Пройти такая фиксация может двумя путями, и
+    оба молчаливые: чтение реестра сорвалось — сторож уходит с дороги; сданная заявка прочитана
+    открытой — у вкладки «есть поток», и субагента под ним пропускают.
+    """
+    home = stub_project(tmp_path, "home", profile_text())
+    tree = stream_worktree(home, "agent-a1b2c3")
+    registry = home / ".git" / "wave-board" / "streams"
+    released = lay_claims_the_hooks_judge_by(claim_reader, registry)
+    commit = {
+        "session_id": "sess-tab",
+        "agent_id": "a1b2c3",
+        "agent_type": "general-purpose",
+        "cwd": str(tree),
+        "tool_input": {"command": 'git commit -m "x"'},
+    }
+
+    def speak() -> str:
+        done = run_hook(CLAIM_GUARD, tree, commit, home)
+        assert done.returncode == 0, done.stderr
+        if not done.stdout.strip():
+            return ""
+        # Разбираем, а не сверяем строкой: порядок полей в ответе у каждого процесса свой.
+        answer = json.loads(done.stdout)["hookSpecificOutput"]
+        return f"{answer['permissionDecision']}: {answer['permissionDecisionReason']}"
+
+    assert_the_hook_speaks_with_any_cache(
+        claim_reader, registry, released, speak, "deny: ", "вызов пришёл от субагента"
+    )
+
+
+@needs_pwsh
+@needs_git
+def test_the_delivery_hook_delivers_whatever_the_cache_is(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Сторож доставки приносит находку с любым кэшем: его поломка выглядит как «сказать нечего».
+
+    Находка адресована веткой, которую вкладка помнит как свою прежнюю. Ту же ветку вёл поток, ныне
+    сданный: прочитай его открытым — имя осталось бы за ним, и находка не пришла бы никому. Второй
+    ответ — о соседе, который правит тот же файл, — берётся целиком из его заявки: пропади она из
+    списка, о соседе не было бы ни слова.
+    """
+    home = stub_project(tmp_path, "home", profile_text())
+    tree = stream_worktree(home)
+    registry = home / ".git" / "wave-board" / "streams"
+    released = lay_claims_the_hooks_judge_by(claim_reader, registry)
+    board = registry.with_name("board.jsonl")
+    board.write_text(board_line(to="feat/search", title="поиск переехал") + "\n", encoding="utf-8")
+    own = open_claim(
+        str(tree),
+        stream="40",
+        branch="feat/wave9-tree",
+        former_branches=["feat/search"],
+        session_id="sess-own",
+        claimed_at=hours_ago(2),
+        seen_at=hours_ago(1),
+        files=["src/pipe.py"],
+        # Время впереди: список тронутых файлов не пересчитают, сколько бы ни шла проверка.
+        files_at=hours_ago(-24),
+    )
+    # Свою заявку сторож переписывает на каждом ходу, и в кэше ей не место. Чтобы её не запомнил и
+    # первый запуск, она записана «в будущем»: иначе исход решала бы скорость машины.
+    path = lay_claim(registry, "own", json.dumps(own, ensure_ascii=False))
+    claim_reader.date([path], written=time.time() + 24 * 3600)
+
+    def speak() -> str:
+        # Показанное второй раз не показывают, поэтому каждый запуск — первый ход новой сессии.
+        shutil.rmtree(tree / ".claude" / ".cache", ignore_errors=True)
+        turn = {"session_id": "sess-own", "cwd": str(tree)}
+        done = run_hook(DELIVER, tree, turn, home, "-Stage", "Prompt")
+        assert done.returncode == 0, done.stderr
+        return context_text(done.stdout)
+
+    assert_the_hook_speaks_with_any_cache(
+        claim_reader, registry, released, speak, "поиск переехал", "«Витрины»", "src/pipe.py"
+    )
 
 
 # ─── Вне проекта, которому он служит, сторож не делает ничего ────────────────────────────────────
