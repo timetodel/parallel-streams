@@ -12321,7 +12321,7 @@ def test_a_claim_only_the_shell_can_parse_is_never_kept(
     cold = claim_reader.read(registry, **pace)
     assert_same_reading(cold, full, "вольности JSON, кэша нет")
     assert claim_cache(registry).names == plain, "запомнена заявка, чей текст не строгий JSON"
-    before = claim_cache(registry).path.read_bytes()
+    before = claim_cache(registry).path.stat().st_mtime_ns
 
     if linked:
         behind.write_text(plain_claim(6, name="за ссылкой"), encoding="utf-8")
@@ -12330,7 +12330,7 @@ def test_a_claim_only_the_shell_can_parse_is_never_kept(
     warm = claim_reader.read(registry, **pace)
     assert_same_reading(warm, full, "вольности JSON, кэш готов")
     assert sorted(warm.opened) == sorted([*loose, *linked])
-    assert claim_cache(registry).path.read_bytes() == before, (
+    assert claim_cache(registry).path.stat().st_mtime_ns == before, (
         "файл переписан, хотя запоминать было нечего — и так на каждом чтении"
     )
 
