@@ -7,11 +7,18 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.12"]
+        include:
+          # GitHub builds no Python 3.9 for Ubuntu 26.04, which `ubuntu-latest` has become: the job
+          # failed before its first test. 3.9 is the oldest version the renderer promises to run on,
+          # so it stays covered, on the newest image that still has it.
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.12"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
