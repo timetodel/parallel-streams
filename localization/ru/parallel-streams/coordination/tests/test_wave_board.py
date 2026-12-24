@@ -11112,6 +11112,12 @@ function Get-ClaimCurrentNames {
     $script:Carried++
     return (& $script:RealCarried -Claim $Claim)
 }
+$script:Recipes = 0
+$script:RealRecipe = ${function:Get-ClaimCacheRecipe}
+function Get-ClaimCacheRecipe {
+    $script:Recipes++
+    return (& $script:RealRecipe)
+}
 if ($Ask.stumble) {
     # Первое же обращение за состоянием срывается: у чтения с кэшем оно приходится на запись кэша.
     $script:Stumbled = $false
@@ -11169,6 +11175,7 @@ $readings = foreach ($round in @($Ask.rounds)) {
     $script:Opened.Clear()
     $script:OnDisk.Clear()
     $script:Carried = 0
+    $script:Recipes = 0
     $claims = @()
     $refusal = ''
     try {
@@ -11180,6 +11187,7 @@ $readings = foreach ($round in @($Ask.rounds)) {
         opened  = @($script:Opened)
         on_disk = @($script:OnDisk)
         carried = $script:Carried
+        recipes = $script:Recipes
         refusal = $refusal
         picture = @(Get-StandPicture -Claims $claims)
         head    = if ($round.put) { Get-StandCacheHead } else { '' }
@@ -11238,6 +11246,7 @@ class Reading:
     opened: list[str]  # какие заявки открывали, по порядку: имена файлов без расширения
     on_disk: list[int]  # сколько записей обещал файл кэша при каждом открытии; -1 — файла нет
     carried: int  # сколько раз вычисляли носимые имена заявки
+    recipes: int  # сколько раз считали рецепт кэша
     refusal: str  # чем отказал строгий читатель; пусто — не отказал
     picture: list[dict[str, str]]  # список заявок: поле → значение вместе с типом
     head: str  # первая строка файла кэша после чтения, если перед ним файл подкладывали
@@ -11776,8 +11785,9 @@ def test_a_claim_rewritten_with_the_same_length_and_time_is_seen(
         claim_reader.date([path], written=written, created=created)
         stamp = claim_reader.ask("stamp", path=str(path))
         if stamp != kept:
-            # Кэш не переписываем: каждая следующая правка сверяется с той же запомненной записью.
-            got = claim_reader.read(registry)
+            # Кэш не переписываем: каждая следующая правка сверяется с той же запомненной записью. Порог
+            # поэтому не ноль — но и меньше числа заявок: реестру не больше порога кэш не открывают.
+            got = claim_reader.read(registry, rewrite_after=1)
             assert got.of("c01")["Record"].count(f"name=String «{name}»") == 1, (
                 f"правка не замечена: было {kept}, стало {stamp}, прочитано {got.of('c01')}"
             )
@@ -12481,12 +12491,19 @@ def test_a_small_registry_has_no_cache_and_deleting_it_changes_nothing(
 ) -> None:
     """До тридцати двух заявок кэша нет вовсе, а удалить его можно когда угодно — ответ тот же.
 
-    Числа здесь настоящие, без подмен. Тридцать третья в счёт не идёт, пока запомнить её нельзя: иначе
-    реестр с одной правленной руками заявкой переписывал бы файл зря. И мелкая правка файла не
-    переписывает: дешевле открыть заявку ещё раз, чем писать всё заново на каждом ходу каждой вкладки.
+    Числа здесь настоящие, без подмен. Реестр, которому кэш не положен, за него и не платит: рецепт —
+    отпечаток всего текста библиотеки, и считали бы его впустую на каждом ходу и на каждом коммите.
+
+    Тридцать третья в счёт не идёт, пока запомнить её нельзя: иначе реестр с одной правленной руками
+    заявкой переписывал бы файл зря. И мелкая правка файла не переписывает: дешевле открыть заявку ещё
+    раз, чем писать всё заново на каждом ходу каждой вкладки.
     """
     registry = tmp_path / "streams"
     names = lay_plain_claims(claim_reader, registry, 32)
+    tiny = claim_reader.read(registry)
+    assert tiny.names == names
+    assert tiny.recipes == 0, "кэша у такого реестра не бывает, а рецепт для него посчитан"
+
     lay_claim(registry, "by-hand", "// правлено руками\n" + plain_claim(40))
     claim_reader.settle(registry, "by-hand")
     small = claim_reader.read(registry)
@@ -12496,6 +12513,7 @@ def test_a_small_registry_has_no_cache_and_deleting_it_changes_nothing(
     names += lay_plain_claims(claim_reader, registry, 1, first=33)
     full = claim_reader.read(registry)
     assert claim_cache(registry).names == names
+    assert full.recipes == 1, "счётчик рецептов не при деле — ноль выше ничего не говорил"
     before = claim_cache(registry).path.read_bytes()
 
     lay_claim(registry, "c01", plain_claim(1))
