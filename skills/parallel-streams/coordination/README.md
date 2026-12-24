@@ -88,7 +88,8 @@ branch, and they need no merge.
 
 The folder `streams-cache` sits there too: a cache derived from the claims, so that reading the
 registry doesn't open every one of them again. It is safe to delete at any moment: the claims are
-then read from their own files. While the registry holds 32 claims or fewer, it isn't created.
+then read from their own files. While the registry holds 32 claims or fewer, it is neither created
+nor read.
 
 ## Which tab runs a stream
 
