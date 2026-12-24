@@ -119,9 +119,13 @@ function Get-StuckBlock {
     # This is the one place where the mechanism admits delivery didn't happen. Without it, a failure
     # looks like silence, and silence looks like "the neighbour has nothing to say."
     try {
-        $gitDir = (& git rev-parse --git-dir 2>$null)
-        $common = (& git rev-parse --git-common-dir 2>$null)
-        if ($LASTEXITCODE -ne 0 -or -not $gitDir -or -not $common) { return $null }
+        # The directories come from git's shared answer, and in exactly the form git names them itself:
+        # in the canonical one the summary would also appear in the subfolders of the main folder, where
+        # it was not shown.
+        $known = Get-GitAnswers
+        $gitDir = if ($known) { $known.GitDir } else { & git rev-parse --git-dir 2>$null }
+        $common = if ($known) { $known.CommonDir } else { & git rev-parse --git-common-dir 2>$null }
+        if ((-not $known -and $LASTEXITCODE -ne 0) -or -not $gitDir -or -not $common) { return $null }
         if ($gitDir.Trim() -ne $common.Trim()) { return $null }
         if (-not (Test-Path $Board)) { return $null }
         $records = @(Get-OpenRecords -Path $Board)
