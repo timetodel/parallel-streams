@@ -761,6 +761,19 @@ function Get-FolderKey {
     return (([string]$Path) -replace '\\', '/').TrimEnd('/').ToLowerInvariant()
 }
 
+# The current worktree's root as a folder key, normalized once per run.
+$script:WaveBoardTreeRootKey = ''
+
+function Get-TreeRootKey {
+    # EVERY claim of the registry is compared against the root ("is it ours"), and normalizing it once
+    # per claim is paying for nothing. We remember only a root that git named: while it keeps silent,
+    # `Get-TreeRoot` answers with the current folder, and that one may be changed in the course of a run.
+    if ($script:WaveBoardTreeRootKey) { return $script:WaveBoardTreeRootKey }
+    $key = Get-FolderKey -Path (Get-TreeRoot)
+    if ($script:WaveBoardTreeRoot) { $script:WaveBoardTreeRootKey = $key }
+    return $key
+}
+
 function Get-RepositoryPlace {
     param([string]$Path)
     # Where a folder sits, in one git start: `Key` — the shared git directory of its repository, as a
@@ -1368,7 +1381,9 @@ function Read-ClaimRecord {
                     State = 'broken'; Record = $null; Reason = 'the claim names no worktree'
                 }
             }
-            return [pscustomobject]@{ State = 'ok'; Record = $record; Reason = '' }
+            # The text goes out together with the parsed form: the claim cache remembers the text itself, not a
+            # retelling (see `Get-ClaimCacheLine`), and opening the file a second time for it is paying twice.
+            return [pscustomobject]@{ State = 'ok'; Record = $record; Reason = ''; Text = $text }
         } catch {
             if (Test-MissingPathFailure -Failure $_) {
                 return [pscustomobject]@{ State = 'missing'; Record = $null; Reason = '' }
@@ -1467,28 +1482,72 @@ function Get-WorktreeNameIndex {
     return $index
 }
 
+function Get-GitNamedFolders {
+    # The folders git knows more about than what's recorded in a claim: the live worktrees and the root
+    # of the current one. For a claim of such a folder the carried names depend on git, and they have to
+    # be computed afresh on every read; for any other they follow from the claim's text alone. The key
+    # is `Get-FolderKey`.
+    $folders = New-FolderKeyMap
+    foreach ($key in (Get-WorktreeNameIndex).Keys) { $folders[$key] = $true }
+    $folders[(Get-TreeRootKey)] = $true
+    return $folders
+}
+
+function Select-DistinctNames {
+    param($Names)
+    # Non-empty names without repeats, in their former order — the same as `Where-Object { $_ } |
+    # Select-Object -Unique`, but without a pipeline: names are computed for every claim of the registry.
+    #
+    # ‼️ We count as equal EXACTLY the names that `Select-Object -Unique` does: it compares case-
+    # sensitively and by the run's culture, not byte by byte. Byte by byte, names it counts as one
+    # differ too (an accent as a separate mark, an invisible joiner inside) — and a stream would
+    # silently get an extra name. `-ceq` stands first for the price: a .NET method call costs the shell
+    # several times more than its own comparison.
+    $found = @()
+    foreach ($name in $Names) {
+        if (-not $name) { continue }
+        $known = $false
+        foreach ($other in $found) {
+            if ($other -ceq $name -or [string]::Compare($other, $name, $false) -eq 0) {
+                $known = $true
+                break
+            }
+        }
+        if (-not $known) { $found += $name }
+    }
+    return $found
+}
+
+function Get-ClaimRecordedNames {
+    param($Claim)
+    # The names recorded in THE CLAIM ITSELF when it announced: branch and working folder. Neither git,
+    # nor the clock, nor neighbouring claims affect them. Weeding out empty ones and repeats is up to
+    # the caller.
+    Get-StreamKey -Raw ([string]$Claim.branch)
+    Get-StreamKey -Raw ([string]$Claim.worktree)
+}
+
 function Get-ClaimCurrentNames {
     param($Claim)
     # The names a stream carries RIGHT NOW. Three sources: what was recorded in the claim when it
     # announced (branch and working folder), its worktree's current branch, and — if this is our own
     # session — what's visible right this moment, for when git stays completely silent.
+    #
+    # ‼️ It's called once for every claim read, and the overwhelming majority of claims have had no tree
+    # for a long time. The body must stay cheap: no pipelines, no .NET method calls, no normalizing the
+    # tree root on every call.
     if (-not $Claim) { return @(Get-CurrentKeys) }
-    $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($raw in @([string]$Claim.branch, [string]$Claim.worktree)) {
-        $names.Add((Get-StreamKey -Raw $raw))
-    }
     $here = Get-FolderKey -Path $Claim.worktree
     # The worktree's current names come from the index, not from a walk of every worktree.
-    $tree = $null
-    if ((Get-WorktreeNameIndex).TryGetValue($here, [ref]$tree)) {
-        foreach ($name in $tree) { $names.Add($name) }
-    }
-    # Whether this is our own claim we check against the tree ROOT: a claim records that, not
-    # whatever folder the session happened to be launched from.
-    if ($here -eq (Get-FolderKey -Path (Get-TreeRoot))) {
-        foreach ($key in (Get-CurrentKeys)) { $names.Add($key) }
-    }
-    return @($names | Where-Object { $_ } | Select-Object -Unique)
+    $tree = (Get-WorktreeNameIndex)[$here]
+    $names = @(
+        Get-ClaimRecordedNames -Claim $Claim
+        if ($null -ne $tree) { $tree }
+        # Whether this is our own claim we check against the tree ROOT: a claim records that, not
+        # whatever folder the session happened to be launched from.
+        if ($here -eq (Get-TreeRootKey)) { Get-CurrentKeys }
+    )
+    return (Select-DistinctNames -Names $names)
 }
 
 function Get-ClaimRememberedNames {
@@ -1503,6 +1562,9 @@ function Get-ClaimRememberedNames {
     # `-Current` is the claim's carried names when the caller already has them: the registry loader
     # computes them for the record anyway, and asking a second time doubled its cost.
     if (-not $Claim) { return @() }
+    # Nothing to remember — that's most claims: they have no former branch names at all, or the list is
+    # empty.
+    if ($null -eq $Claim.former_branches -or @($Claim.former_branches).Count -eq 0) { return @() }
     $current = if ($PSBoundParameters.ContainsKey('Current')) {
         @($Current)
     } else {
@@ -1512,7 +1574,7 @@ function Get-ClaimRememberedNames {
         $key = Get-StreamKey -Raw ([string]$raw)
         if ($key -and $key -notin $current) { $key }
     }
-    return @($names | Select-Object -Unique)
+    return (Select-DistinctNames -Names $names)
 }
 
 function Get-ClaimTakenFrom {
@@ -1759,9 +1821,17 @@ function Set-ClaimSupersessions {
     # unrolls nested lists, and every record's takeovers would fuse into one.
     $moves = [object[]]::new($count)
     for ($i = 0; $i -lt $count; $i++) {
-        $when = Get-ClaimMoment -Raw $records[$i].Record.claimed_at
+        # The claim has neither of the two succession fields — there's nothing to parse, and such claims
+        # are the overwhelming majority of the registry. We only ask whether the field IS THERE: what in
+        # it counts as a takeover is decided by the parsing itself.
+        $claim = $records[$i].Record
+        if ($null -eq $claim.taken_from -and $null -eq $claim.past_takeovers) {
+            $moves[$i] = @()
+            continue
+        }
+        $when = Get-ClaimMoment -Raw $claim.claimed_at
         $mine = [System.Collections.Generic.List[object]]::new()
-        foreach ($move in (Get-ClaimTakeovers -Claim $records[$i].Record)) {
+        foreach ($move in (Get-ClaimTakeovers -Claim $claim)) {
             $mine.Add([pscustomobject]@{
                     Wave   = $move.Wave
                     Stream = $move.Stream
@@ -1773,20 +1843,17 @@ function Set-ClaimSupersessions {
         }
         $moves[$i] = @($mine)
     }
-    # Every record's folder, normalized ONCE, and the records grouped by folder in registry order. A
-    # takeover names the folder it took from, so its victims are looked up by that folder instead of
+    # Every record's folder is the key the loader normalized — and the records are grouped by folder in
+    # registry order. A record the loader didn't assemble carries no ready key: we normalize its folder
+    # here, and everyone who compares records by folder does the same.
+    # A takeover names the folder it took from, so its victims are looked up by that folder instead of
     # walking the whole registry for every takeover: takeovers times records, with every released
     # claim kept forever, only grows.
     $folders = [string[]]::new($count)
     $byFolder = New-FolderKeyMap
     for ($i = 0; $i -lt $count; $i++) {
-        $folders[$i] = Get-FolderKey -Path $records[$i].Record.worktree
-        $same = $null
-        if (-not $byFolder.TryGetValue($folders[$i], [ref]$same)) {
-            $same = [System.Collections.Generic.List[int]]::new()
-            $byFolder[$folders[$i]] = $same
-        }
-        $same.Add($i)
+        $folders[$i] = $records[$i].FolderKey ?? (Get-FolderKey -Path $records[$i].Record.worktree)
+        $byFolder[$folders[$i]] += @($i)
     }
     for ($i = 0; $i -lt $count; $i++) {
         # ‼️ A RELEASED claim still holds its takeover. The temptation to skip it is strong ("the session
@@ -1908,7 +1975,7 @@ function Set-ClaimSupersessions {
         $at = $records[$takenBy[$loser].Taker]
         while ($null -ne $at -and -not $seen.ContainsKey([string]$at.File)) {
             $seen[[string]$at.File] = $true
-            $next = $passedTo["$address>$(Get-FolderKey -Path $at.Record.worktree)"]
+            $next = $passedTo["$address>$($at.FolderKey ?? (Get-FolderKey -Path $at.Record.worktree))"]
             if ($null -eq $next -or $seen.ContainsKey([string]$records[$next.Index].File)) { break }
             $at = $records[$next.Index]
         }
@@ -1996,7 +2063,7 @@ function Get-StreamNames {
     if (-not $Claim) { return @(Get-CurrentKeys) }
     $here = Get-FolderKey -Path $Claim.worktree
     foreach ($entry in @($Claims)) {
-        if ((Get-FolderKey -Path $entry.Record.worktree) -ne $here) {
+        if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -ne $here) {
             continue
         }
         return @($entry.Keys)
@@ -2031,11 +2098,14 @@ function Get-ClaimFiles {
     # the registry just doesn't exist yet. There isn't — we say so out loud.
     #
     # Everything else (no permission, access closed off) is trouble right away, no further questions asked.
+    #
+    # We hand out not paths but file descriptions: the system puts each one's length and times into the
+    # same listing, and by them the claim cache recognizes an unchanged claim without opening it.
     $deadline = (Get-Date).AddMilliseconds((Get-ClaimReadTimeoutMs -Strict:$Strict))
     $reason = 'reason unknown'
     while ($true) {
         try {
-            return @([System.IO.Directory]::GetFiles($Dir, '*.json'))
+            return @([System.IO.DirectoryInfo]::new($Dir).GetFiles('*.json', [System.IO.SearchOption]::TopDirectoryOnly))
         } catch {
             if (Test-MissingPathFailure -Failure $_) {
                 if (Test-PathReachable -Path $Dir) { return @() }
@@ -2053,23 +2123,520 @@ function Get-ClaimFiles {
     return @()
 }
 
-function Get-Claims {
-    param([string]$Dir, [switch]$Strict)
-    # The whole registry, with computed state. Ordered by wave and stream number, so display doesn't
-    # jump around from run to run.
+function Get-ClaimTextFields {
+    param($Claim, $GitNamed)
+    # The fields of a registry record that follow from THE CLAIM'S TEXT ALONE: while the file hasn't
+    # changed they are the same whenever they're computed. Everything that depends on the clock, on git
+    # and on neighbouring claims is added by the loader — afresh on every read. That's why the state of
+    # an unreleased claim isn't here: it depends on the clock.
     #
-    # ‼️ `-Strict` is for whoever uses this list to CHOOSE A STREAM NUMBER, look up a task's owner, or
-    # decide a finding's fate. It cannot afford to miss a neighbour: a skipped claim gives two streams
-    # the same address, an answer of "nobody took this task," and a finding accepted by an already-
-    # released stream — all silently and permanently. Tolerant readers (the delivery hook on every
-    # move, board display) stay quiet and work with what they got: there, a miss costs one invisible
-    # line, not an address.
+    # ‼️ Names that came from git never appear here. Git knows the folder (`-GitNamed`, see
+    # `Get-GitNamedFolders`) — we take only those recorded in the claim, and the loader picks up the
+    # current ones; it doesn't — `Get-ClaimCurrentNames` answers exactly the recorded ones. That way
+    # it's called once per claim read.
+    $folder = Get-FolderKey -Path $Claim.worktree
+    $current = @(if ($GitNamed[$folder]) {
+            Select-DistinctNames -Names (Get-ClaimRecordedNames -Claim $Claim)
+        } else {
+            Get-ClaimCurrentNames -Claim $Claim
+        })
+    $released = [string]$Claim.state -eq 'released'
+    return [pscustomobject]@{
+        WaveKey    = Get-WaveKey -Raw ([string]$Claim.wave)
+        StreamKey  = Get-StreamNumberKey -Raw ([string]$Claim.stream)
+        FolderKey  = $folder
+        Current    = $current
+        # The carried names are handed to the remembered ones ready-made: asking for them a second
+        # time there doubled the cost of every record.
+        Remembered = @(Get-ClaimRememberedNames -Claim $Claim -Current $current)
+        State      = $(if ($released) { Get-ClaimState -Claim $Claim } else { '' })
+        Closed     = $released
+    }
+}
+
+function New-ClaimEntry {
+    param([string]$File, $Record, $Fields, $GitNamed)
+    # A registry record. Assembled in ONE place, wherever the claim came from — its own file or the
+    # cache: let two places assemble it and one day the records would differ by a field, and the
+    # deciding places would never see it.
     #
-    # We do NOT check whether the folder exists separately: an existence check answers "no" in cases
-    # where it's really "not visible," and that's exactly the substitution every hole of this class
-    # rested on. The listing answers instead — it tells "no folder" apart from "couldn't check."
-    $claims = [System.Collections.Generic.List[object]]::new()
-    foreach ($file in (Get-ClaimFiles -Dir $Dir -Strict:$Strict)) {
+    # `-Fields` is what follows from the claim's text alone (`Get-ClaimTextFields`). Here the rest is
+    # added to it: the current names from git and the state by the clock. ‼️ Neither is in the cache
+    # nor can be: the claim file doesn't change meanwhile, and a remembered answer would look right
+    # forever.
+    $current = $Fields.Current
+    $remembered = $Fields.Remembered
+    if ($GitNamed[$Fields.FolderKey]) {
+        $current = @(Get-ClaimCurrentNames -Claim $Record)
+        $remembered = @(Get-ClaimRememberedNames -Claim $Record -Current $current)
+    }
+    return [pscustomobject]@{
+        File            = $File
+        Record          = $Record
+        WaveKey         = $Fields.WaveKey
+        StreamKey       = $Fields.StreamKey
+        Current         = $current
+        Remembered      = $remembered
+        Keys            = @()
+        Silenced        = @()
+        State           = $(if ($Fields.Closed) { $Fields.State } else { Get-ClaimState -Claim $Record })
+        # ‼️ The SINGLE "this record is closed" flag — EVERY deciding place in the toolkit rests
+        # on it: rivals for a number, handing out names, the recipient check, a finding's
+        # fate, release, closing a finding, both liveness marks and the delivery hook.
+        # Before, each of them asked in its own way, and some read the `state` field of
+        # THEIR OWN file directly, bypassing the parsed registry. A takeover isn't reflected
+        # in the loser's file at all (its file is never touched), so it would go on getting
+        # the mail of the address's new owner and snuffing it out for them — the same
+        # trouble as a doubled address, only from the other side.
+        Closed          = $Fields.Closed
+        # Separate from closed-ness: "the address was taken" and "the stream was released"
+        # are cured differently and told to a human differently. Filled in by the second
+        # pass below, as is `TakenBy`.
+        Superseded      = $false
+        # The record that took this one's address: filled in by the second pass below.
+        TakenBy         = $null
+        # The moment of THE VERY takeover that silenced this record. The taking record may
+        # have several takeovers (its current one and each past one), and its current fields
+        # would speak of a different event — while the human is told about this one.
+        TakenAt         = $null
+        # Who runs this address NOW. Not the same as the taking record: in a chain of
+        # takeovers the middle folder silences and the last one runs.
+        AddressLedBy    = $null
+        # The last folder in this address's chain of takeovers — where it ended up in the
+        # end. Needed where no leading record is left at all: sending a human to the middle
+        # folder of the chain is wrong, there's nothing about that address there any more.
+        AddressChainEnd = $null
+        # The worktree folder normalized for comparison. Takeover parsing, the search for one's own
+        # claim and the display ordering all compare against every record's folder — we normalize it
+        # once.
+        FolderKey       = $Fields.FolderKey
+    }
+}
+
+# ─── Claim cache ─────────────────────────────────────────────────────────────────────────────────
+#
+# Every claim stays in the registry forever, and the registry is read whole on every move of a session
+# and on every commit. At a thousand claims, opening, parsing and computing each one costs more than
+# a hook's time limit, and a hook that's cut off does nothing at all — and says nothing about it.
+# Between two reads, though, only a few of them change. So a derived file lies next to the registry:
+# every claim's text and what follows from it.
+#
+# ‼️ The cache NEVER answers the question of which claims exist. The directory listing decides that,
+# and a cache entry is good only while the claim file's length, times and attributes are exactly the
+# same. Copies of earlier versions of the toolkit write claims knowing nothing about the cache, and
+# the file itself is the only thing to believe here.
+#
+# ‼️ Trouble with the cache isn't a slow answer, it's a wrong or a missing one. The hooks run in the
+# "an error stops" mode and end on "anything unexpected — exit with zero": an exception that got out
+# of here would switch the guard off without a single word. So everything that's wrong with the cache
+# means one thing: there is no cache, we read the claims as we did without it. A strict reader's
+# refusal about a CLAIM itself is a different matter: it goes out in the same words.
+#
+# The numbers are small functions: the tests replace them and don't wait.
+
+function Get-ClaimCacheSaveSeconds {
+    # How often a long read sets aside what it has done. Less often — and a read cut off by a hook
+    # would lose a noticeable part of its limit; more often — and writing the file would itself become
+    # a noticeable cost.
+    return 2
+}
+
+function Get-ClaimCacheRewriteCount {
+    # This many claims read afresh isn't yet a reason to rewrite the file: opening three dozen is
+    # cheaper than writing everything again on every move of every session. A registry no bigger than
+    # this lives without a cache altogether.
+    return 32
+}
+
+function Get-ClaimCacheSettleSeconds {
+    # A claim written just now is read but not remembered. Within the same clock tick it may be
+    # rewritten once more with the same length (reproduced: eight times out of five hundred), and the
+    # earlier text would look right forever. A remembered one is older than this margin, and any
+    # rewrite of it gets a different time.
+    return 10
+}
+
+function Get-ClaimCacheKeepDays {
+    # How long a cache nobody has touched lives: every version of the toolkit has a file of its own,
+    # and the earlier ones pile up.
+    return 30
+}
+
+function Get-ClaimCacheMark {
+    # The first words of the file. Cleanup recognizes its own by them, so a new layout of the file
+    # changes the number after the mark, not the mark itself.
+    return 'parallel-streams claim cache'
+}
+
+function Get-BytesDigest {
+    param([byte[]]$Bytes, [int]$From = 0)
+    # A digest of the bytes starting at the given place. By means the earliest seven already has: the
+    # short calls for the same thing only appeared in 7.1, and the toolkit promises to work from 7.0.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [System.BitConverter]::ToString($sha.ComputeHash($Bytes, $From, $Bytes.Length - $From))
+    } finally {
+        $sha.Dispose()
+    }
+    return ($hash -replace '-', '').ToLowerInvariant()
+}
+
+function Get-ClaimCacheRecipe {
+    # By which recipe what's stored was computed. A different recipe means a different file: versions
+    # of the toolkit, the Russian and the English tree, different shells don't use each other's cache
+    # and don't overwrite it.
+    #
+    # ‼️ The recipe is a digest of the WHOLE text of the library, not of a list of "functions the
+    # stored data depends on": one day someone would forget to extend such a list, and a new version
+    # would answer with what was computed the old way. The price is one full read after any edit, even
+    # an edit of a comment.
+    #
+    # ‼️ We take the text from the LOADED code, not from disk: an update changes the file under a hook
+    # that's already running, and that one would put records of the old shape under the new one's name.
+    #
+    # Culture and time zone are hidden inputs of the same computation: repeated names are weeded out by
+    # the run's culture, and a name that looks like a time with a zone is turned into local time by the
+    # JSON parser.
+    $ast = ${function:Get-Claims}.Ast
+    while ($ast.Parent) { $ast = $ast.Parent }
+    $said = @(
+        Get-ClaimCacheMark
+        [string]$PSVersionTable.PSVersion
+        [cultureinfo]::CurrentCulture.Name
+        [System.TimeZoneInfo]::Local.Id
+        $ast.Extent.Text
+    ) -join "`n"
+    return (Get-BytesDigest -Bytes ([System.Text.Encoding]::UTF8.GetBytes($said))).Substring(0, 16)
+}
+
+function Get-ClaimCacheShape {
+    # The shape of one WHOLE cache record: which fields, in what order, of what kind each — and nothing
+    # beyond that.
+    #
+    # ‼️ A correct digest says nothing about the shape of a record, and the shell doesn't stumble on a
+    # missing field — it answers with emptiness: a released claim without the closed-ness flag would
+    # read as open. In a trial build a file of an earlier shape with a correct digest was once accepted
+    # — and the commit guard went silent. So the shape is checked before records are believed, and on
+    # every record.
+    #
+    # With one pattern over the text, not by walking the parsed fields: on a thousand records a walk by
+    # the shell's means would eat up what the cache exists for. The claim's own text stands last, and
+    # we find its end by the brackets — otherwise an extra field behind it would pass for its
+    # continuation.
+    $text = '"(?>[^"\\]+|\\.)*"'
+    $list = "\[(?:$text(?:, ?$text)*)?\]"
+    $claim = '\{(?>[^"{}\[\]]+|"(?>[^"\\]+|\\.)*"|(?<deep>[{\[])|(?<-deep>[}\]]))*(?(deep)(?!))\}'
+    $fields = @(
+        "`"Name`": ?$text"
+        "`"Stamp`": ?$text"
+        "`"WaveKey`": ?$text"
+        "`"StreamKey`": ?$text"
+        "`"FolderKey`": ?$text"
+        "`"Current`": ?$list"
+        "`"Remembered`": ?$list"
+        "`"State`": ?$text"
+        '"Closed": ?(?:true|false)'
+        "`"Record`": ?$claim"
+    )
+    return "\A\{$($fields -join ', ?')\}\z"
+}
+
+function Get-ClaimCacheLine {
+    param([string]$Name, [string]$Stamp, [string]$Text, $Fields)
+    # The cache line for one claim; empty — it mustn't be remembered.
+    #
+    # What's stored is the claim's TEXT, not the parsed and reassembled form: a reassembled one would
+    # differ in how dates and numbers look. It's later parsed by the same parser as the file, and the
+    # answer comes out the same down to the last type.
+    #
+    # ‼️ Only strict JSON with one object on top. The shell's parser forgives more — comments, trailing
+    # commas — while here the text goes onto one line, and an "up to the end of the line" comment would
+    # eat everything after it. In strict JSON a line break only ever stands BETWEEN words and folds
+    # into a space without consequences.
+    $document = $null
+    try {
+        $document = [System.Text.Json.JsonDocument]::Parse($Text)
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return '' }
+    } catch {
+        return ''
+    } finally {
+        if ($document) { $document.Dispose() }
+    }
+    # Characters outside ASCII go as codes: half of a composite character that ended up alone in a name
+    # doesn't go into a file otherwise, and the name would come back from the cache different.
+    $counted = [ordered]@{
+        Name       = $Name
+        Stamp      = $Stamp
+        WaveKey    = $Fields.WaveKey
+        StreamKey  = $Fields.StreamKey
+        FolderKey  = $Fields.FolderKey
+        Current    = $Fields.Current
+        Remembered = $Fields.Remembered
+        State      = $Fields.State
+        Closed     = $Fields.Closed
+    } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii
+    # ‼️ Spaces and line breaks at the edges are cut off: the shape check expects the braces side by
+    # side, and one line that fails it cancels the whole file — and nobody would have a cache, silently
+    # and on every read.
+    return "$($counted -replace '\}\z', ''),`"Record`":$($Text.Trim() -replace '[\r\n]\s*', ' ')}"
+}
+
+function Open-ClaimCacheFile {
+    param([string]$Path)
+    # We open without keeping a neighbour from replacing the file with their own. Busy — we try twice
+    # more: it's held for fractions of a second, and there's no point waiting longer — without the
+    # cache the reader manages on its own.
+    for ($try = 1; $true; $try++) {
+        try {
+            return [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        } catch {
+            if ($try -ge 3) { throw }
+            Start-Sleep -Milliseconds 30
+        }
+    }
+}
+
+function Open-ClaimCache {
+    param([string]$Dir, [string]$Prefix, $Files, [datetime]$Moment, [long]$Began)
+    # The cache for this read: which records are good right now and what of the freshly read may be
+    # remembered. Never fails.
+    #
+    # We judge validity for the whole listing AT ONCE, not as the reading goes: what's half done is set
+    # aside into the same file, and good records the reading hasn't reached yet would be lost from it.
+    $cache = [pscustomobject]@{
+        # The cache file and the start of its first line; empty — this read has no cache at all.
+        Path     = ''
+        Head     = ''
+        # The first line of the file as this read saw or left it: by it we know whether a neighbour has
+        # put their own file there since.
+        Seen     = ''
+        # Claim file name → the signs it's recognized by next time. Only for those that may be
+        # remembered.
+        Stamps   = [hashtable]::new([System.StringComparer]::Ordinal)
+        # Claim file name → the ready registry record.
+        Ready    = @{}
+        # The file's records and their lines, place for place: the good ones go into the new file as is.
+        Items    = @()
+        Lines    = @()
+        # The lines of the freshly read and how many of them aren't saved yet.
+        Fresh    = @()
+        Unsaved  = 0
+        # What the time until the next save is counted from.
+        Since    = $Began
+        # The folders git knows about. Asked once per read and only when there is at least one claim in
+        # the registry.
+        GitNamed = $null
+    }
+    # A registry holding no more claims than the threshold can never get a file: that many freshly
+    # read ones don't write it. We leave BEFORE the signs and the recipe: the recipe is a digest of the
+    # whole library text, and a small project would pay for it on every move and get nothing. A file
+    # left over from times when there were more claims isn't looked at here either: three dozen claims
+    # can be opened without it.
+    if ($Files.Count -le (Get-ClaimCacheRewriteCount)) { return $cache }
+    try {
+        # A folder next to the registry, as with the tabs. ‼️ Not inside the registry: earlier versions
+        # list `*.json` there, and any slip with a name would become a broken claim to them.
+        $parent = [System.IO.Path]::GetDirectoryName($Dir.TrimEnd('/', '\'))
+        if (-not $parent) { return $cache }
+        $settled = $Moment.AddSeconds(-(Get-ClaimCacheSettleSeconds)).Ticks
+        foreach ($file in $Files) {
+            $written = $file.LastWriteTimeUtc.Ticks
+            $created = $file.CreationTimeUtc.Ticks
+            # A link isn't remembered: the listing speaks of the link itself, and an edit of the file
+            # behind it can't be seen from the listing.
+            if ($written -lt $settled -and $created -lt $settled -and
+                -not ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                $cache.Stamps[$file.Name] = "$($file.Length):${written}:${created}:$([int]$file.Attributes)"
+            }
+        }
+        $recipe = Get-ClaimCacheRecipe
+        $cache.Head = "$(Get-ClaimCacheMark) 1 $recipe"
+        $cache.Path = [System.IO.Path]::Combine($parent, 'streams-cache', "claims-$recipe.txt")
+    } catch {
+        return $cache
+    }
+    try {
+        if (-not [System.IO.File]::Exists($cache.Path)) { return $cache }
+        $stream = Open-ClaimCacheFile -Path $cache.Path
+        try {
+            $memory = [System.IO.MemoryStream]::new()
+            $stream.CopyTo($memory)
+            $bytes = $memory.ToArray()
+        } finally {
+            $stream.Dispose()
+        }
+        $whole = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $end = $whole.IndexOf([char]10)
+        if ($end -lt 0) { return $cache }
+        $cache.Seen = $whole.Substring(0, $end)
+        if ($cache.Seen -cnotmatch "\A$($cache.Head) ([0-9]{1,9}) ([0-9a-f]{64})\z") { return $cache }
+        $count = [int]$Matches[1]
+        $digest = $Matches[2]
+        # The first line holds only ASCII characters, so it ends at the same place in bytes as in text.
+        if ((Get-BytesDigest -Bytes $bytes -From ($end + 1)) -cne $digest) { return $cache }
+        $lines = $whole.Substring($end + 1) -split "\n"
+        if ($lines.Count -ne $count) { return $cache }
+        if (@($lines -cnotmatch (Get-ClaimCacheShape)).Count -gt 0) { return $cache }
+        $items = ("{`"All`":[$($lines -join ',')]}" | ConvertFrom-Json).All
+        $known = [hashtable]::new([System.StringComparer]::Ordinal)
+        foreach ($item in $items) { $known[$item.Name] = $item }
+        if ($known.Count -ne $count) { return $cache }
+        $ready = [hashtable]::new([System.StringComparer]::Ordinal)
+        foreach ($file in $Files) {
+            $name = $file.Name
+            $item = $known[$name]
+            if ($null -eq $item -or $item.Stamp -cne $cache.Stamps[$name]) { continue }
+            if ($null -eq $cache.GitNamed) { $cache.GitNamed = Get-GitNamedFolders }
+            $ready[$name] = New-ClaimEntry -File "$Prefix$name" -Record $item.Record -Fields $item `
+                -GitNamed $cache.GitNamed
+        }
+        $cache.Items = $items
+        $cache.Lines = $lines
+        $cache.Ready = $ready
+    } catch {
+        # A stumble amid records already accepted is the same trouble as a file that didn't read: we
+        # believe none of them.
+        $cache.Ready = @{}
+    }
+    return $cache
+}
+
+function Test-ClaimCacheYields {
+    param($Cache, [int]$Count)
+    # Whether to give way to the file lying there now. Only what's half done asks: a neighbour may have
+    # read to the end meanwhile, and their file is fuller than ours.
+    #
+    # ‼️ A file this read opened itself doesn't count as a neighbour's, however many records it
+    # promises: after all the times changed at once it's big and wholly useless, and were we to give
+    # way to it, what's done would never get set aside.
+    if (-not [System.IO.File]::Exists($Cache.Path)) { return $false }
+    $reader = [System.IO.StreamReader]::new((Open-ClaimCacheFile -Path $Cache.Path))
+    try { $first = $reader.ReadLine() } finally { $reader.Dispose() }
+    if ($first -ceq $Cache.Seen) { return $false }
+    return ($first -cmatch "\A$($Cache.Head) ([0-9]{1,9}) [0-9a-f]{64}\z" -and [int]$Matches[1] -ge $Count)
+}
+
+function Save-ClaimCache {
+    param($Cache, [switch]$Midway)
+    # Puts into the file everything known to be good: the accepted records and the freshly read ones.
+    # Didn't work — we keep quiet: the next read will try again, and this one's answer no longer
+    # depends on the file.
+    #
+    # We write alongside and move into place: a reader sees the old file or the new one, never half.
+    # There's deliberately no lock — a hook would wait for it inside its own time limit. Each one writes
+    # a good file whole, the last one stays, and what a neighbour lost costs a few extra reads.
+    $side = "$($Cache.Path).tmp-$PID"
+    try {
+        $lines = @(
+            for ($i = 0; $i -lt $Cache.Items.Count; $i++) {
+                if ($null -ne $Cache.Ready[$Cache.Items[$i].Name]) { $Cache.Lines[$i] }
+            }
+            $Cache.Fresh
+        )
+        if ($Midway -and (Test-ClaimCacheYields -Cache $Cache -Count $lines.Count)) { return }
+        $body = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+        $first = "$($Cache.Head) $($lines.Count) $(Get-BytesDigest -Bytes $body)"
+        $head = [System.Text.Encoding]::UTF8.GetBytes("$first`n")
+        $folder = [System.IO.Path]::GetDirectoryName($Cache.Path)
+        $null = [System.IO.Directory]::CreateDirectory($folder)
+        $stream = [System.IO.File]::Open($side, 'Create', 'Write', 'None')
+        try {
+            $stream.Write($head, 0, $head.Length)
+            $stream.Write($body, 0, $body.Length)
+        } finally {
+            $stream.Dispose()
+        }
+        for ($try = 1; $true; $try++) {
+            try {
+                [System.IO.File]::Move($side, $Cache.Path, $true)
+                break
+            } catch {
+                if ($try -ge 3) { throw }
+                Start-Sleep -Milliseconds 30
+            }
+        }
+        $Cache.Seen = $first
+        $Cache.Unsaved = 0
+        Remove-StaleClaimCaches -Dir $folder
+    } catch {
+        try { [System.IO.File]::Delete($side) } catch { $null = $_ }
+    } finally {
+        # After a failure too: trying on every following claim would cost more than the read itself.
+        $Cache.Since = [System.Environment]::TickCount64
+    }
+}
+
+function Remove-StaleClaimCaches {
+    param([string]$Dir)
+    # Cleanup of caches nobody uses. Silent on any failure.
+    #
+    # ‼️ Deletion is irreversible, so only what's RECOGNIZED as our own gets deleted, as with the tabs
+    # (`Remove-StaleTabRecords`): the folder turned out to be a link or a folder junction — no cleanup
+    # at all; a cache — only if its first line starts with our mark; the leftover of a write cut off
+    # between "wrote alongside" and "moved" may carry no mark and is recognized by the exact shape of
+    # its name. Such a file lives for an instant, and after a day it's certainly abandoned.
+    try {
+        $folder = [System.IO.DirectoryInfo]::new($Dir)
+        if (($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $folder.LinkTarget) {
+            return
+        }
+        $now = [datetime]::UtcNow
+        $stale = $now.AddDays(-(Get-ClaimCacheKeepDays))
+        $torn = $now.AddDays(-1)
+        foreach ($file in $folder.GetFiles('claims-*')) {
+            try {
+                if ($file.Name -cmatch '\Aclaims-[0-9a-f]{16}\.txt\.tmp-[0-9]+\z') {
+                    if ($file.LastWriteTimeUtc -lt $torn) { $file.Delete() }
+                    continue
+                }
+                if ($file.LastWriteTimeUtc -ge $stale) { continue }
+                if ($file.Name -cnotmatch '\Aclaims-[0-9a-f]{16}\.txt\z') { continue }
+                $reader = [System.IO.StreamReader]::new((Open-ClaimCacheFile -Path $file.FullName))
+                try { $first = $reader.ReadLine() } finally { $reader.Dispose() }
+                if ($first -cmatch "\A$(Get-ClaimCacheMark) ") { $file.Delete() }
+            } catch {
+                continue
+            }
+        }
+    } catch {
+        return
+    }
+}
+
+function Add-ClaimToCache {
+    param($Cache, [string]$Name, [string]$Text, $Fields)
+    # Remembers a freshly read one, and in a long read also sets aside what's done. Never fails: this
+    # read's answer no longer depends on the cache here.
+    #
+    # ‼️ We set aside as we go, not only at the end. A full read costs more than a hook's time limit: a
+    # cut-off one would leave nothing behind, the next would be cut off at the same place — and so on
+    # until the first calm minute, that is, the hooks would stay silent exactly when they're needed.
+    try {
+        $line = Get-ClaimCacheLine -Name $Name -Stamp $Cache.Stamps[$Name] -Text $Text -Fields $Fields
+        if (-not $line) { return }
+        $Cache.Fresh += $line
+        $Cache.Unsaved++
+        if ($Cache.Unsaved -gt (Get-ClaimCacheRewriteCount) -and
+            [System.Environment]::TickCount64 - $Cache.Since -ge 1000 * (Get-ClaimCacheSaveSeconds)) {
+            Save-ClaimCache -Cache $Cache -Midway
+        }
+    } catch {
+        $null = $_
+    }
+}
+
+function Read-ClaimEntries {
+    param($Files, [string]$Prefix, $Cache, [switch]$Strict)
+    # Registry records in the order of the listing: the unchanged ones from the cache, the rest from
+    # their own files.
+    foreach ($info in $Files) {
+        $name = $info.Name
+        $ready = $Cache.Ready[$name]
+        if ($null -ne $ready) {
+            $ready
+            continue
+        }
+        $file = "$Prefix$name"
         $read = Read-ClaimRecord -Path $file -Strict:$Strict
         # ‼️ For the strict reader, ANY outcome besides "read it" is a refusal out loud. To whoever
         # is choosing a number or looking up a task's owner, "file busy" and "file broken" are the
@@ -2088,48 +2655,21 @@ function Get-Claims {
         }
         $record = $read.Record
         if (-not $record) { continue }
-        $state = Get-ClaimState -Claim $record
-        # The carried names are computed once and handed to the remembered ones: asking for them a
-        # second time there doubled the cost of every record.
-        $current = @(Get-ClaimCurrentNames -Claim $record)
-        $claims.Add([pscustomobject]@{
-                File         = $file
-                Record       = $record
-                WaveKey      = Get-WaveKey -Raw ([string]$record.wave)
-                StreamKey    = Get-StreamNumberKey -Raw ([string]$record.stream)
-                Current      = $current
-                Remembered   = @(Get-ClaimRememberedNames -Claim $record -Current $current)
-                Keys         = @()
-                Silenced     = @()
-                State        = $state
-                # ‼️ The SINGLE "this record is closed" flag — EVERY deciding place in the toolkit rests
-                # on it: rivals for a number, handing out names, the recipient check, a finding's
-                # fate, release, closing a finding, both liveness marks and the delivery hook.
-                # Before, each of them asked in its own way, and some read the `state` field of
-                # THEIR OWN file directly, bypassing the parsed registry. A takeover isn't reflected
-                # in the loser's file at all (its file is never touched), so it would go on getting
-                # the mail of the address's new owner and snuffing it out for them — the same
-                # trouble as a doubled address, only from the other side.
-                Closed       = ($state -eq 'released')
-                # Separate from closed-ness: "the address was taken" and "the stream was released"
-                # are cured differently and told to a human differently. Filled in by the second
-                # pass below, as is `TakenBy`.
-                Superseded   = $false
-                # The record that took this one's address: filled in by the second pass below.
-                TakenBy      = $null
-                # The moment of THE VERY takeover that silenced this record. The taking record may
-                # have several takeovers (its current one and each past one), and its current fields
-                # would speak of a different event — while the human is told about this one.
-                TakenAt      = $null
-                # Who runs this address NOW. Not the same as the taking record: in a chain of
-                # takeovers the middle folder silences and the last one runs.
-                AddressLedBy = $null
-                # The last folder in this address's chain of takeovers — where it ended up in the
-                # end. Needed where no leading record is left at all: sending a human to the middle
-                # folder of the chain is wrong, there's nothing about that address there any more.
-                AddressChainEnd = $null
-            })
+        if ($null -eq $Cache.GitNamed) { $Cache.GitNamed = Get-GitNamedFolders }
+        $fields = Get-ClaimTextFields -Claim $record -GitNamed $Cache.GitNamed
+        New-ClaimEntry -File $file -Record $record -Fields $fields -GitNamed $Cache.GitNamed
+        if ($Cache.Path -and $null -ne $Cache.Stamps[$name]) {
+            Add-ClaimToCache -Cache $Cache -Name $name -Text $read.Text -Fields $fields
+        }
     }
+    if ($Cache.Unsaved -gt (Get-ClaimCacheRewriteCount)) { Save-ClaimCache -Cache $Cache }
+}
+
+function Complete-ClaimList {
+    param($Entries)
+    # What can only be decided over the WHOLE registry at once: takeovers, names and ordering. None of
+    # it is in the cache: the answer depends on neighbouring claims, not on one's own.
+    #
     # ‼️ Names are handed out in a SECOND pass, once the whole registry is assembled: which stream a
     # name answers to depends on whether anyone else carries or remembers it too. That question
     # can't be settled one claim at a time, and a wrong answer to it hands the same finding to two
@@ -2146,13 +2686,65 @@ function Get-Claims {
     # answer to names along with its address, and handing out names looks at the closed-ness flag.
     # Swap the passes and the losing session would take the branch name away from the address's new
     # owner.
-    return @((Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries @($claims))) |
-            Sort-Object -Property @(
-                @{ Expression = { $_.WaveKey } }
-                @{ Expression = { $_.StreamKey } }
-                @{ Expression = { (Get-ClaimOrder -Claim $_.Record).When } }
-                @{ Expression = { (Get-ClaimOrder -Claim $_.Record).Path } }
-            ))
+    #
+    # The ordering keys are laid out beforehand and we sort by ready values: a code block per key of
+    # every record cost more than the sorting itself. The announce time is the same as in
+    # `Get-ClaimOrder`: almost always it's already parsed into a date, and there's no need to ask for
+    # it. The tree path there is the folder key, and the record has it ready.
+    $rows = foreach ($entry in (Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries $Entries))) {
+        $when = $entry.Record.claimed_at
+        if ($when -isnot [datetime]) { $when = (Get-ClaimOrder -Claim $entry.Record).When }
+        [pscustomobject]@{
+            Wave   = $entry.WaveKey
+            Stream = $entry.StreamKey
+            When   = $when
+            Path   = $entry.FolderKey
+            Entry  = $entry
+        }
+    }
+    return @(foreach ($row in ($rows | Sort-Object -Property Wave, Stream, When, Path)) { $row.Entry })
+}
+
+function Get-Claims {
+    param([string]$Dir, [switch]$Strict)
+    # The whole registry, with computed state. Ordered by wave and stream number, so display doesn't
+    # jump around from run to run.
+    #
+    # ‼️ `-Strict` is for whoever uses this list to CHOOSE A STREAM NUMBER, look up a task's owner, or
+    # decide a finding's fate. It cannot afford to miss a neighbour: a skipped claim gives two streams
+    # the same address, an answer of "nobody took this task," and a finding accepted by an already-
+    # released stream — all silently and permanently. Tolerant readers (the delivery hook on every
+    # move, board display) stay quiet and work with what they got: there, a miss costs one invisible
+    # line, not an address.
+    #
+    # We do NOT check whether the folder exists separately: an existence check answers "no" in cases
+    # where it's really "not visible," and that's exactly the substitution every hole of this class
+    # rested on. The listing answers instead — it tells "no folder" apart from "couldn't check."
+    $began = [System.Environment]::TickCount64
+    # ‼️ The moment is taken BEFORE the listing: a claim rewritten during it must count as written just
+    # now.
+    $moment = [datetime]::UtcNow
+    $files = @(Get-ClaimFiles -Dir $Dir -Strict:$Strict)
+    # A claim's path is put together as a string, exactly the way one's own claim's name calls it
+    # (`Get-ClaimPath`).
+    $prefix = [System.IO.Path]::Combine($Dir, ' ').TrimEnd(' ')
+    $cache = Open-ClaimCache -Dir $Dir -Prefix $prefix -Files $files -Moment $moment -Began $began
+    $entries = @(Read-ClaimEntries -Files $files -Prefix $prefix -Cache $cache -Strict:$Strict)
+    if ($cache.Ready.Count -gt 0) {
+        # The last barrier. The shape of every cache record is already checked, but should the common
+        # passes stumble on even one, the exception would go out to the hooks, and they'd keep silent.
+        # We start over without the cache: if the trouble was in the claims themselves, the same
+        # stumble comes out from there, as it did before.
+        try {
+            return @(Complete-ClaimList -Entries $entries)
+        } catch {
+            $cache.Ready = @{}
+            $cache.Fresh = @()
+            $cache.Unsaved = 0
+        }
+        $entries = @(Read-ClaimEntries -Files $files -Prefix $prefix -Cache $cache -Strict:$Strict)
+    }
+    return @(Complete-ClaimList -Entries $entries)
 }
 
 function Find-Claims {
@@ -2216,8 +2808,8 @@ function Find-ClaimByWorktree {
     $wanted = @($Paths | ForEach-Object { Get-FolderKey -Path $_ } |
             Where-Object { $_ } | Select-Object -Unique)
     if ($wanted.Count -eq 0) { return $null }
-    $mine = @($Claims | Where-Object {
-            (Get-FolderKey -Path $_.Record.worktree) -in $wanted
+    $mine = @(foreach ($entry in @($Claims)) {
+            if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -in $wanted) { $entry }
         })
     # We ask for open-ness with the SINGLE flag: a superseded record looks open in its own file (its
     # file is never touched), and were we to read the field directly, a session whose address was
@@ -2246,6 +2838,13 @@ function Get-ClaimEntry {
     # by the recorded worktree folder.
     if (-not $Claims) { return $null }
     if ($Path) {
+        # First the path AS IS: the directory listing and one's own claim's name put it together the same
+        # way, and there's usually no need to normalize the path of every registry record. Letter case
+        # isn't told apart here, as the comparison by normalized path below doesn't either: of two files
+        # differing only in case, both will name the same one — the first in registry order.
+        foreach ($entry in @($Claims)) {
+            if ($entry.File -eq $Path) { return $entry }
+        }
         $wanted = Get-FolderKey -Path $Path
         foreach ($entry in @($Claims)) {
             if ((Get-FolderKey -Path $entry.File) -eq $wanted) { return $entry }
@@ -2254,7 +2853,9 @@ function Get-ClaimEntry {
     if ($Claim -and $Claim.worktree) {
         $here = Get-FolderKey -Path $Claim.worktree
         # An open one is preferred: in a reused folder a released record sits alongside.
-        $mine = @($Claims | Where-Object { (Get-FolderKey -Path $_.Record.worktree) -eq $here })
+        $mine = @(foreach ($entry in @($Claims)) {
+                if (($entry.FolderKey ?? (Get-FolderKey -Path $entry.Record.worktree)) -eq $here) { $entry }
+            })
         $open = @($mine | Where-Object { -not $_.Closed })
         if ($open.Count -eq 1) { return $open[0] }
         if ($mine.Count -eq 1) { return $mine[0] }
