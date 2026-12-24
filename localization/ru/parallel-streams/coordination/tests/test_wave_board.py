@@ -13439,6 +13439,9 @@ TROUBLED_PLACES = ("главная папка", "подпапка рабочег
 # Где лежит набор, когда не прямо в проекте, и откуда о нём судят.
 KIT_PLACES = ("в рабочем дереве", "по ссылке", "во вложенном репозитории", "вне репозиториев")
 KIT_JUDGED_FROM = ("главная папка", "рабочее дерево", "вложенный репозиторий", "хранилище наборов")
+# Набор во вложенном репозитории, а судят о папке, названной через `..` из него наружу: такой путь
+# подсказке при правке плана приходит как есть. Косые черты — обоих видов.
+KIT_LEFT_BY_DOTS = ("через `..`", "через `..` с прямой чертой")
 
 
 @dataclass
@@ -13568,6 +13571,9 @@ def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
         if kit in kits:
             for place in KIT_JUDGED_FROM:
                 play((kit, place), kit, {"go": str(places[place]), "ask": ["served"]})
+    for name, slash in zip(KIT_LEFT_BY_DOTS, (os.sep, "/")):
+        step = {"go": str(nested), "about": f"{nested}{slash}..", "ask": ["served"]}
+        play(("во вложенном репозитории", name), "во вложенном репозитории", step)
     # Корень и имена потока процесс запоминает при первом вопросе, поэтому до перехода их не спрашивают.
     by_path = ["served", "main", "prefix"]
     play(
@@ -13701,7 +13707,8 @@ def test_the_kit_serves_the_repository_git_finds_for_it(git_scenes: GitScenes, k
     вложенном репозитории — та же ошибка с другой стороны: путь к нему начинается с корня проекта.
     """
     judged = {}
-    for place in KIT_JUDGED_FROM:
+    dotted = KIT_LEFT_BY_DOTS if kit == "во вложенном репозитории" else ()
+    for place in (*KIT_JUDGED_FROM, *dotted):
         scene = scene_of(git_scenes, kit, place)
         [step] = scene.steps
         judged[place] = assert_answers_as_apart(step, scene)["served"]
