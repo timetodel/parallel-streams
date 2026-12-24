@@ -25,13 +25,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install pytest
-      - name: The coordination kit is formatted
+      - name: The coordination kit is formatted and passes the lint
         # Projects copy the kit's coordination folder as is and may check it with their own
         # formatter. Without this step 1.17.0 shipped tests that such a check rewrote, and the
         # plain update of the kit went red there. The line length comes from ruff.toml.
+        # Such a project also lints the folder with its own rules, and that went red twice (1.20.2,
+        # 1.22.0), so the lint below runs here with rules of that kind.
         run: |
           pip install ruff==0.15.13
           ruff format --check skills/parallel-streams/coordination localization/ru/parallel-streams/coordination
+          ruff check --isolated --target-version py312 --line-length 100 --select E,F,I,N,W,UP,B,SIM,RUF --ignore E501,RUF001,RUF002,RUF003 skills/parallel-streams/coordination localization/ru/parallel-streams/coordination
       - name: Unit tests
         run: python -m pytest tests -q
       - name: PowerShell is present (the channel tests skip themselves without it)
