@@ -12336,6 +12336,31 @@ def test_a_claim_only_the_shell_can_parse_is_never_kept(
 
 
 @needs_pwsh
+def test_white_space_around_a_claim_does_not_switch_the_cache_off(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Пробелы и переводы строк снаружи скобок заявки кэшу не помеха.
+
+    Такое оставляет ручная правка: редактор дописывает перевод строки в конец. Заявка остаётся строгим
+    JSON и запоминается, а строка с такими краями не прошла бы проверку вида — и из-за неё одной кэшу
+    не верили бы целиком, на каждом чтении.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    lay_claim(registry, "c02", plain_claim(2) + "\n")
+    lay_claim(registry, "c03", "  " + plain_claim(3))
+    claim_reader.settle(registry, "c02", "c03")
+
+    full = read_without_cache(claim_reader, registry)
+    cold = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(cold, full, "пробелы по краям, кэша нет")
+    assert claim_cache(registry).names == names
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "пробелы по краям, кэш готов")
+    assert warm.opened == [], f"кэшу не поверили, открывали заново: {warm.opened}"
+
+
+@needs_pwsh
 def test_several_processes_read_and_rewrite_the_cache_at_once(
     tmp_path: Path, claim_reader: ClaimReader
 ) -> None:

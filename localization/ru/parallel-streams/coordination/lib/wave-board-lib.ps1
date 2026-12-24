@@ -2273,7 +2273,9 @@ function Get-ClaimCacheLine {
         State      = $Fields.State
         Closed     = $Fields.Closed
     } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii
-    return "$($counted -replace '\}\z', ''),`"Record`":$($Text -replace '[\r\n]\s*', ' ')}"
+    # ‼️ Пробелы и переводы строк по краям срезаются: проверка вида ждёт скобки вплотную, а одна не
+    # прошедшая её строка отменяет весь файл — и кэша не было бы ни у кого, молча и на каждом чтении.
+    return "$($counted -replace '\}\z', ''),`"Record`":$($Text.Trim() -replace '[\r\n]\s*', ' ')}"
 }
 
 function Open-ClaimCacheFile {
