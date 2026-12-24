@@ -35,9 +35,9 @@ This project follows [Semantic Versioning](https://semver.org/).
   `## Home` adds two starts to the last two, as before. Where one question cannot answer everything,
   each part asks its own again and the answers are the same.
 
-  Nothing needs to be done after updating. Copies of an older version keep working on the same
-  registry next to the new one; they ignore the cache and gain nothing from it. The folder
-  `streams-cache` may be deleted at any moment.
+Nothing needs to be done after updating. Copies of an older version keep working on the same registry
+next to the new one; they ignore the cache and gain nothing from it. The folder `streams-cache` may be
+deleted at any moment.
 
 ## [1.21.0] — 2026-11-23
 
