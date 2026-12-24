@@ -42,6 +42,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -13788,4 +13789,562 @@ def test_a_tab_at_the_root_of_a_tree_with_its_own_copy_is_served_as_before(tmp_p
     )
     assert STANDS_ASIDE in context_text(told.stdout), (
         f"in a fork clone the session is no longer told that the guard stands aside: {told.stdout!r}"
+    )
+
+
+# ─── One question to git about its own folder ────────────────────────────────────────────────────
+#
+# The tree's root, the branch, the service directories of the tree and of the repository — the guard
+# asked git for them one at a time: seven starts per tab turn, nine per commit, — and on a loaded
+# machine each one waits both for the processor and for the antivirus. Now a process asks about its
+# own folder once and about everything at once.
+#
+# ‼️ The starts are what this wins, and the answers are what it can lose, silently too: the guards
+# end with "anything unexpected — exit zero". So the right answer isn't written here as a string,
+# it's assembled from SEPARATE questions: the check asks git them itself, the very ones each caller
+# asked before.
+#
+# Starting a shell costs more than all the rest, so there is one for all the scenes. The library and
+# the guards are loaded anew for every scene: they remember nothing of the last one, like a new
+# process.
+
+GIT_STAND = r"""#Requires -Version 7
+param([string]$Scenes, $Scene)
+$ErrorActionPreference = 'Stop'
+if ($Scenes) {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $StandGit = @(Get-Command git -CommandType Application)[0].Source
+    # The same question from the same folder gets the same answer: git isn't started again for it.
+    $StandAnswers = [System.Collections.Generic.Dictionary[string, object]]::new()
+    $said = foreach ($one in (Get-Content -LiteralPath $Scenes -Raw -Encoding utf8 | ConvertFrom-Json)) {
+        try {
+            & $PSCommandPath -Scene $one
+        } catch {
+            @{ failure = "$($_.Exception.Message) $($_.ScriptStackTrace)" }
+        }
+    }
+    ConvertTo-Json -InputObject @($said) -Compress -Depth 8 -EscapeHandling EscapeNonAscii
+    exit 0
+}
+
+$env:CLAUDE_PROJECT_DIR = $Scene.project
+. (Join-Path $Scene.kit 'lib/wave-board-lib.ps1')
+
+# Prefixed names: the guards started from here see these variables and could shadow them.
+$StandStarts = [System.Collections.Generic.List[object]]::new()
+$StandCaller = ''
+$StandTrouble = $Scene.trouble
+function git {
+    $words = @($args | ForEach-Object { [string]$_ })
+    # The single question is known by its content: apart, root and common dir aren't asked together.
+    $single = '--show-toplevel' -in $words -and '--git-common-dir' -in $words
+    # Another folder is asked about through `-C`, one's own plainly or through it too.
+    $about = if ($words[0] -ceq '-C') { $words[1] } else { $PWD.Path }
+    $StandStarts.Add(@{
+            caller = $StandCaller; here = $PWD.Path; about = $about; question = "$words"; single = $single
+        })
+    if ($single -and $StandTrouble -eq 'did not start') { throw 'git did not start' }
+    if ($single -and $StandTrouble -eq 'refused') { $global:LASTEXITCODE = 128; return }
+    if ($single -and $StandTrouble -eq 'silent') { $global:LASTEXITCODE = 0; return }
+
+    $known = $words
+    if ($StandTrouble -eq 'old') { $known = @($words | Where-Object { $_ -notlike '--path-format=*' }) }
+    $question = "$($PWD.Path)|$($known -join '|')"
+    if (-not $StandAnswers.ContainsKey($question)) {
+        $lines = @(& $StandGit @known 2>$null)
+        $StandAnswers[$question] = @{ lines = $lines; code = $LASTEXITCODE }
+    }
+    $lines = $StandAnswers[$question].lines
+    if ($known.Count -lt $words.Count) {
+        # Git before 2.31 doesn't know `--path-format`: it prints it back on a line of its own and
+        # names the directories as it would without it. The other words give one line each.
+        $next = 0
+        $lines = @(foreach ($word in $words) {
+                if ($word -like '--path-format=*') { $word }
+                elseif ($word -eq 'HEAD' -or $word -match '^--(show|git|is)-') { $lines[$next++] }
+            })
+    }
+    $global:LASTEXITCODE = $StandAnswers[$question].code
+    return $lines
+}
+
+$callers = @{
+    served = { Test-ServedFolder -Path $folder }
+    main   = { Test-MainWorktree -Path $folder }
+    board  = { Get-BoardPath }
+    root   = { Get-TreeRoot }
+    keys   = { @(Get-CurrentKeys) -join ' ' }
+    prefix = { (Get-RepositoryPlace -Path $folder).Prefix }
+    # The guards are real and load the library themselves: for counting starts each is a process.
+    start  = { "$(& (Join-Path $Scene.kit 'hooks/deliver-wave-board.ps1') -Stage Start)" -match 'stuck record' }
+    commit = { "$(& (Join-Path $Scene.kit 'hooks/guard-claim-before-publish.ps1'))" -match 'never announced itself' }
+}
+$steps = foreach ($step in $Scene.steps) {
+    if ($step.go) { Set-Location -LiteralPath $step.go }
+    $folder = if ($step.about) { $step.about } else { $PWD.Path }
+    $env:STAND_HOOK_CALL = @{ cwd = $PWD.Path; tool_input = @{ command = 'git commit -m x' } } | ConvertTo-Json
+    $answers = @{ folder = $folder }
+    foreach ($StandCaller in $step.ask) {
+        $answers[$StandCaller] = try { & $callers[$StandCaller] } catch { "refused: $($_.Exception.Message)" }
+    }
+    $answers
+}
+return @{ steps = @($steps); starts = $StandStarts }
+"""
+
+# Who asks: the library's functions in one process — and whole guards, each a process of its own.
+LIBRARY_CALLERS = ("served", "main", "board", "root", "keys")
+GIT_PROCESSES = (LIBRARY_CALLERS, ("start",), ("commit",))
+EVERY_CALLER = (*LIBRARY_CALLERS, "prefix", "start", "commit")
+
+# Where the tab stands: here git answers everything it is asked.
+ORDINARY_PLACES = (
+    "main folder",
+    "subfolder of the main folder",
+    "worktree",
+    "subfolder of a worktree",
+    "detached HEAD",
+    "nested repository",
+    "subfolder of the main folder through a link",
+    "main folder in another letter case",
+)
+# And here not everything or nothing: no branch yet, no working tree, no repository.
+ODD_PLACES = ("no commit yet", "git directory", "outside a repository")
+
+GIT_TROUBLES = ("refused", "silent", "did not start", "old")
+# In the first place the delivery guard has to speak up, in the second the commit guard.
+TROUBLED_PLACES = ("main folder", "subfolder of a worktree")
+
+# Where the kit lies when not right in the project, and where it is judged from.
+KIT_PLACES = ("in a worktree", "through a link", "in a nested repository", "outside repositories")
+KIT_JUDGED_FROM = ("main folder", "worktree", "nested repository", "kit store")
+# The kit is in the nested repository, and the folder judged is named through `..` out of it: such a
+# path reaches the plan-edit nudge as it is. Slashes of both kinds.
+KIT_LEFT_BY_DOTS = ("through `..`", "through `..` with a forward slash")
+
+
+@dataclass
+class GitScene:
+    """One scene of the stand: the answers step by step and every git start they cost."""
+
+    kit: Path
+    project: str
+    steps: list[dict[str, Any]]
+    starts: list[dict[str, Any]]
+
+    def about_here(self, callers: tuple[str, ...]) -> list[dict[str, Any]]:
+        """The questions of these callers about the very folder they stand in."""
+        return [
+            start
+            for start in self.starts
+            if start["caller"] in callers
+            and "rev-parse" in start["question"]
+            and folder_key(start["about"]) == folder_key(start["here"])
+        ]
+
+
+GitScenes = dict[tuple[str, ...], GitScene]
+
+
+def put_kit(folder: Path) -> Path:
+    """A copy of the kit without its checks."""
+    ignored = shutil.ignore_patterns("__pycache__", "tests")
+    shutil.copytree(COORDINATION_DIR, folder, ignore=ignored)
+    return folder
+
+
+def put_stand_kit(folder: Path) -> Path:
+    """A kit copy whose guards take the call from the stand: the shell has one stdin for all."""
+    reader = put_kit(folder) / "lib" / "hook-io.ps1"
+    reader.write_text("function Read-HookInput { return $env:STAND_HOOK_CALL }\n", encoding="utf-8")
+    return folder
+
+
+def link_folder(link: Path, target: Path) -> bool:
+    """A link to a folder; False — one can't be made here."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.fixture(scope="module")
+def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
+    """All the section's scenes, played by one shell. One missing — it can't be built here."""
+    assert pwsh
+    root = tmp_path_factory.mktemp("git-once")
+    home = stub_project(root, "home", profile_text())
+    tree = stream_worktree(home)
+    detached = home / ".claude" / "worktrees" / "wave9-detached"
+    git(home, "worktree", "add", "--detach", str(detached))
+    # Like a submodule: `.git` is a file, and the service directory lies inside the project's one.
+    nested = home / "vendor" / "nested"
+    apart = str(home / ".git" / "nested")
+    git(home, "init", "-b", "main", "--separate-git-dir", apart, str(nested))
+    who = ("-c", "user.email=test@example.com", "-c", "user.name=probe")
+    git(nested, *who, "commit", "--allow-empty", "-m", "first")
+    unborn = stub_project(root, "unborn", profile_text())
+    store = stub_project(root, "store", profile_text())
+    plain = root / "plain"
+    plain.mkdir()
+    board = home / ".git" / "wave-board" / "board.jsonl"
+    # With an empty registry the guards wouldn't get as far as the list of worktrees.
+    put_claim(registry_dir(board), "neighbour", **open_claim(stand_tree("neighbour")))
+    board.write_text(board_line(to="feat/gone", at=now_minus(30)) + "\n", encoding="utf-8")
+
+    places = {
+        "main folder": home,
+        "subfolder of the main folder": subfolder_of(home),
+        "worktree": tree,
+        "subfolder of a worktree": subfolder_of(tree),
+        "detached HEAD": detached,
+        "nested repository": nested,
+        "no commit yet": unborn,
+        "git directory": home / ".git",
+        "outside a repository": plain,
+        "kit store": store,
+    }
+    if link_folder(root / "by-link", home):
+        places["subfolder of the main folder through a link"] = subfolder_of(root / "by-link")
+    # The kit and the project the environment named when the session started.
+    kits = {
+        "in the project": (put_stand_kit(home / KIT_INSIDE), ""),
+        "in a worktree": (put_stand_kit(tree / KIT_INSIDE), ""),
+        "in a nested repository": (put_stand_kit(nested / KIT_INSIDE), ""),
+        "outside repositories": (put_stand_kit(plain / "coordination"), str(tree)),
+    }
+    # The link leads inside the store, not to its root: the store's `.git` isn't seen along it.
+    linked = home / ".claude" / "skills" / "by-link"
+    if link_folder(linked, put_stand_kit(store / "skills" / "coordination").parent):
+        kits["through a link"] = (linked / "coordination", "")
+
+    names: list[tuple[str, ...]] = []
+    scenes: list[dict[str, Any]] = []
+
+    def play(name: tuple[str, ...], kit: str, *steps: dict[str, object], trouble: str = "") -> None:
+        folder, project = kits[kit]
+        names.append(name)
+        scenes.append(
+            {"kit": str(folder), "project": project, "trouble": trouble, "steps": list(steps)}
+        )
+
+    # On moving to a folder the shell may fix its name's letter case, so it starts in the other one.
+    shouted = home.with_name("HOME")
+    if shouted.exists():
+        play(("main folder in another letter case",), "in the project", {"ask": EVERY_CALLER})
+    for place in (*ORDINARY_PLACES, *ODD_PLACES):
+        if place in places:
+            play((place,), "in the project", {"go": str(places[place]), "ask": EVERY_CALLER})
+    for trouble in GIT_TROUBLES:
+        for place in TROUBLED_PLACES:
+            step = {"go": str(places[place]), "ask": EVERY_CALLER}
+            play((trouble, place), "in the project", step, trouble=trouble)
+    for kit in KIT_PLACES:
+        if kit in kits:
+            for place in KIT_JUDGED_FROM:
+                play((kit, place), kit, {"go": str(places[place]), "ask": ["served"]})
+    for name, slash in zip(KIT_LEFT_BY_DOTS, (os.sep, "/")):
+        step = {"go": str(nested), "about": f"{nested}{slash}..", "ask": ["served"]}
+        play(("in a nested repository", name), "in a nested repository", step)
+    # The process remembers root and stream names on the first question: not asked before the move.
+    by_path = ["served", "main", "prefix"]
+    play(
+        ("moving",),
+        "in the project",
+        {"go": str(home), "ask": [*by_path, "board"]},
+        {"about": str(places["subfolder of a worktree"]), "ask": by_path},
+        {"go": str(nested), "ask": [*LIBRARY_CALLERS, "prefix"]},
+        {"about": str(home), "ask": by_path},
+        {"go": str(home), "ask": [*by_path, "board"]},
+    )
+
+    stand = root / "git-stand.ps1"
+    stand.write_text(GIT_STAND, encoding="utf-8")
+    asked = root / "scenes.json"
+    asked.write_text(json.dumps(scenes), encoding="utf-8")
+    env = hook_env(None)
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    env["CLAUDE_CONFIG_DIR"] = str(root / "claude-config")
+    done = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(stand), "-Scenes", str(asked)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(shouted if shouted.exists() else home),
+        env=env,
+        timeout=900,
+    )
+    assert done.returncode == 0, done.stderr
+    played = {}
+    for name, scene, said in zip(names, scenes, json.loads(done.stdout.strip().splitlines()[-1])):
+        assert "failure" not in said, f"scene {name} broke in the stand itself: {said['failure']}"
+        played[name] = GitScene(Path(scene["kit"]), scene["project"], said["steps"], said["starts"])
+    assert len(played) == len(scenes), done.stderr
+    return played
+
+
+def scene_of(scenes: GitScenes, *name: str) -> GitScene:
+    if name not in scenes:
+        pytest.skip(f"scene '{', '.join(name)}' can't be built here: no links, or case matters")
+    return scenes[name]
+
+
+@lru_cache(maxsize=None)
+def asked_apart(folder: str, *question: str) -> str:
+    """A separate question to git from this folder; empty — git didn't answer it."""
+    done = subprocess.run(
+        ["git", "rev-parse", *question],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def shared_apart(folder: str) -> str:
+    """The common service directory of the folder's repository — for comparison."""
+    return folder_key(asked_apart(folder, "--path-format=absolute", "--git-common-dir"))
+
+
+def answers_apart(folder: str, scene: GitScene) -> dict[str, object]:
+    """What each caller would answer if it asked git a question of its own, as it did before."""
+    shared = asked_apart(folder, "--git-common-dir")
+    own = asked_apart(folder, "--git-dir")
+    root = (asked_apart(folder, "--show-toplevel") or folder).replace("\\", "/").rstrip("/")
+    names = (asked_apart(folder, "--abbrev-ref", "HEAD"), root)
+    # From the main folder git names the directory relative to it, and it is completed from the
+    # tab's folder as the tab knows itself: came through a link, it stays through the link.
+    board = Path(os.path.normpath(os.path.join(folder, shared)), "wave-board", "board.jsonl")
+    served = bool(shared) and shared_apart(folder) in (
+        shared_apart(str(scene.kit / "lib")),
+        shared_apart(scene.project) if scene.project else "",
+    )
+    own_key = folder_key(asked_apart(folder, "--path-format=absolute", "--git-dir"))
+    main = bool(own) and own_key == shared_apart(folder)
+    return {
+        "served": served,
+        "main": main,
+        "board": str(board)
+        if shared
+        else "refused: not a git repository — the wave board has nowhere to live",
+        "root": root,
+        "keys": " ".join(dict.fromkeys(name.split("/")[-1].lower() for name in names if name)),
+        "prefix": asked_apart(folder, "--show-prefix"),
+        # The stuck summary is shown when both directories are NAMED alike, not when they are one
+        # and the same: in a subfolder of the main folder git names them differently, and there's
+        # none.
+        "start": served and own == shared,
+        "commit": served and not main,
+    }
+
+
+def assert_answers_as_apart(step: dict[str, Any], scene: GitScene) -> dict[str, object]:
+    """Checks everything asked at this step; returns the right answers."""
+    apart = answers_apart(step["folder"], scene)
+    wrong = {
+        caller: f"{answer!r} instead of {apart[caller]!r}"
+        for caller, answer in step.items()
+        if caller != "folder" and answer != apart[caller]
+    }
+    assert not wrong, f"{step['folder']}: a separate question gets another answer from git: {wrong}"
+    return apart
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("place", [*ORDINARY_PLACES, *ODD_PLACES])
+def test_every_caller_gets_the_answer_its_own_question_would_give(
+    git_scenes: GitScenes, place: str
+) -> None:
+    """Each caller gets to the letter what git would say to a question of its own.
+
+    The claim's name, the board's address, the stream's names, "is this the main folder" — all of it
+    comes from these answers: let one part ways, and the tab loses its claim or its mail while the
+    guard keeps quiet. The board's path is also printed, so its form is compared too. In the last
+    three places the single question fails by itself, while git answers some of the separate ones.
+    """
+    scene = scene_of(git_scenes, place)
+    [step] = scene.steps
+    assert set(step) == {"folder", *EVERY_CALLER}
+    assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("kit", KIT_PLACES)
+def test_the_kit_serves_the_repository_git_finds_for_it(git_scenes: GitScenes, kit: str) -> None:
+    """Whose kit it is goes by the repository git finds for the KIT'S FOLDER, not its path's look.
+
+    A kit may be put into a project by a link while it lies in someone else's store. The nearest
+    `.git` up such a path is the project's, and a guard that believed it would take on a project it
+    doesn't serve. A kit in a nested repository is the same mistake from the other side: the path to
+    it starts with the project's root.
+    """
+    judged = {}
+    dotted = KIT_LEFT_BY_DOTS if kit == "in a nested repository" else ()
+    for place in (*KIT_JUDGED_FROM, *dotted):
+        scene = scene_of(git_scenes, kit, place)
+        [step] = scene.steps
+        judged[place] = assert_answers_as_apart(step, scene)["served"]
+    assert set(judged.values()) == {True, False}, (
+        f"the scene is built wrong, there is nothing to judge: {judged}"
+    )
+
+
+@needs_pwsh
+@needs_git
+def test_an_answer_about_one_folder_is_never_given_for_another(git_scenes: GitScenes) -> None:
+    """Git's answer belongs to a folder, not to a process: a process asks about several and moves.
+
+    The plan-edit nudge asks about the plan's folder, then about the tab's — and moves to the first.
+    Let git answer it about one folder with the words about another, and the board, the beacon and
+    the names would be someone else's.
+    """
+    scene = scene_of(git_scenes, "moving")
+    folders = [step["folder"] for step in scene.steps]
+    assert len(set(folders)) == 3 and folders[0] == folders[3] == folders[4], folders
+    for step in scene.steps:
+        assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("place", TROUBLED_PLACES)
+@pytest.mark.parametrize("trouble", GIT_TROUBLES)
+def test_when_the_single_question_fails_the_separate_ones_are_asked(
+    git_scenes: GitScenes, trouble: str, place: str
+) -> None:
+    """The single question failed — each caller asks its own, as before, and the answer stays right.
+
+    It can fail in different ways: git exited with an error, said nothing, didn't start at all, or
+    it is old and prints an unknown switch back — then there are more lines than asked for, and the
+    directories are named relative to the folder. An exception from here would switch the guard off
+    without a word, so the guards themselves are compared too. A failure is remembered like an
+    answer: let each caller ask again, and there would be more starts than before the single
+    question.
+    """
+    scene = scene_of(git_scenes, trouble, place)
+    for process in GIT_PROCESSES:
+        asked = scene.about_here(process)
+        assert [one["single"] for one in asked].count(True) == 1, (
+            f"{'/'.join(process)}: the single question must be asked once, and about its own "
+            f"folder it was asked like this: {[one['question'] for one in asked]}"
+        )
+    [step] = scene.steps
+    assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("process", GIT_PROCESSES, ids="/".join)
+def test_a_process_asks_git_about_its_own_folder_once(
+    git_scenes: GitScenes, process: tuple[str, ...]
+) -> None:
+    """Where git answers everything, a process asks it about its folder once, whoever asks.
+
+    Questions about other folders — where the kit lies, what project the environment named — don't
+    count here: their number depends on how the kit is installed.
+    """
+    asked = {
+        place: [one["question"] for one in git_scenes[(place,)].about_here(process)]
+        for place in ORDINARY_PLACES
+        if (place,) in git_scenes
+    }
+    assert all(asked.values()), (
+        f"its own folder wasn't asked about at all — the count means nothing: {asked}"
+    )
+    extra = {place: questions for place, questions in asked.items() if len(questions) > 1}
+    assert not extra, f"git was asked about the own folder more than once: {extra}"
+
+
+def git_starts(trace: Path) -> list[str]:
+    """Git starts in order: git itself writes about each one into the trace folder."""
+    starts = []
+    for path in sorted(trace.iterdir()):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            # A slash in the number is a git that git started itself: the guard doesn't answer
+            # for it.
+            if event["event"] == "start" and "/" not in event["sid"]:
+                starts.append(" ".join(event["argv"][1:]))
+    return starts
+
+
+@needs_pwsh
+@needs_git
+@ISOLATED_GIT
+@pytest.mark.parametrize(
+    "run, most",
+    [
+        # The single question and the list of worktrees.
+        ("tab turn", 2),
+        # Two more questions about origin: the profile names the home repository.
+        ("session start", 4),
+        ("commit", 4),
+    ],
+)
+def test_a_guard_run_starts_git_a_bounded_number_of_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str, most: int
+) -> None:
+    """A guard starts git no more times than allotted: before it came to 7, 11 and 9.
+
+    Starts are counted, not time, and everything is real: the guard is a separate process, the kit
+    lies in the project as it is installed. A limit, not an exact number: fewer starts is no
+    breakage. There is no slack in it, because the scene is ordinary. An extra start is lawful where
+    the single question can't be answered (no commit yet, git older than 2.31), where the kit lies
+    in another tree than the tab, and where the touched files are due for a recount — none of that
+    is here.
+
+    A guard struck dumb hardly starts git, so each one also has to say its piece.
+    """
+    project = clone_with_origin(tmp_path, "home", HOME_ORIGIN)
+    put_kit(project / KIT_INSIDE)
+    tree = stream_worktree(project)
+    board = project / ".git" / "wave-board" / "board.jsonl"
+    # A claim of its own takes the guard as far as the stream's names and the list of worktrees. The
+    # commit guard needs it released: with an open one it would keep quiet. The touched files were
+    # recounted "tomorrow" — there'll be no recount.
+    state = "released" if run == "commit" else "open"
+    own = open_claim(str(tree), branch="feat/wave9-tree", state=state, files_at=hours_ago(-24))
+    put_claim(registry_dir(board), "own", **own)
+    mail = [
+        board_line(to="feat/wave9-tree", title="a finding for this branch"),
+        board_line(id="aaaa0002", to="feat/gone", title="a finding to nowhere", at=now_minus(30)),
+    ]
+    board.write_text("\n".join(mail) + "\n", encoding="utf-8")
+    where, script, args, words = {
+        "tab turn": (tree, DELIVER, ("-Stage", "Prompt"), "a finding for this branch"),
+        "session start": (project, DELIVER, ("-Stage", "Start"), "a finding to nowhere"),
+        "commit": (tree, CLAIM_GUARD, (), "is no longer run"),
+    }[run]
+    call = {
+        "session_id": "s-count",
+        "cwd": str(where),
+        "tool_input": {"command": 'git commit -m "x"'},
+    }
+    trace = tmp_path / "git-trace"
+    trace.mkdir()
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    monkeypatch.delenv("GIT_TRACE2_PARENT_SID", raising=False)
+
+    done = run_hook(where / KIT_INSIDE / "hooks" / script.name, where, call, where, *args)
+
+    assert done.returncode == 0, done.stderr
+    assert words in done.stdout, (
+        f"the guard didn't say its piece, the count means nothing: {done.stdout!r}"
+    )
+    starts = git_starts(trace)
+    assert starts, "git left no trace — nothing to count"
+    assert len(starts) <= most, (
+        f"{run}: git was started times: {len(starts)}, the allotment is {most}:\n  "
+        + "\n  ".join(starts)
     )
