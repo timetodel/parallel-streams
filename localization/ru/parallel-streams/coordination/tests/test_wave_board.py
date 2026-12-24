@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -13312,4 +13313,545 @@ def test_a_tab_at_the_root_of_a_tree_with_its_own_copy_is_served_as_before(tmp_p
     told = run_hook(hooks / DELIVER.name, project, start, started_elsewhere, "-Stage", "Start")
     assert STANDS_ASIDE in context_text(told.stdout), (
         f"в клоне форка сессии больше не говорят, что сторож отходит в сторону: {told.stdout!r}"
+    )
+
+
+# ─── Один вопрос к git о своей папке ─────────────────────────────────────────────────────────────
+#
+# Корень дерева, ветку, служебные каталоги дерева и репозитория сторож спрашивал у git по одному: семь
+# запусков на ход вкладки, девять на фиксацию, — а на загруженной машине каждый ждёт и процессора, и
+# антивируса. Теперь процесс спрашивает о своей папке один раз и обо всём сразу.
+#
+# ‼️ Выигрывают на этом запуски, а проиграть можно ответы, и молча: сторожа кончаются на «любая
+# неожиданность — выйти нулём». Поэтому верный ответ здесь не записан строкой, а собран из ОТДЕЛЬНЫХ
+# вопросов: их проверка задаёт git сама, те же, что каждый спрашивающий задавал прежде.
+#
+# Запуск оболочки дороже всего остального, поэтому она на все сцены одна. Библиотека и сторожа
+# подключаются к каждой сцене заново: памяти прошлой сцены у них нет, как у нового процесса.
+
+GIT_STAND = r"""#Requires -Version 7
+param([string]$Scenes, $Scene)
+$ErrorActionPreference = 'Stop'
+if ($Scenes) {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $StandGit = @(Get-Command git -CommandType Application)[0].Source
+    # На тот же вопрос из той же папки git ответит то же: второй раз его ради этого не запускаем.
+    $StandAnswers = [System.Collections.Generic.Dictionary[string, object]]::new()
+    $said = foreach ($one in (Get-Content -LiteralPath $Scenes -Raw -Encoding utf8 | ConvertFrom-Json)) {
+        try {
+            & $PSCommandPath -Scene $one
+        } catch {
+            @{ failure = "$($_.Exception.Message) $($_.ScriptStackTrace)" }
+        }
+    }
+    ConvertTo-Json -InputObject @($said) -Compress -Depth 8 -EscapeHandling EscapeNonAscii
+    exit 0
+}
+
+$env:CLAUDE_PROJECT_DIR = $Scene.project
+. (Join-Path $Scene.kit 'lib/wave-board-lib.ps1')
+
+# Имена с приставкой: сторожа, запущенные отсюда, видят эти переменные и могли бы их перекрыть.
+$StandStarts = [System.Collections.Generic.List[object]]::new()
+$StandCaller = ''
+$StandTrouble = $Scene.trouble
+function git {
+    $words = @($args | ForEach-Object { [string]$_ })
+    # Единый вопрос узнаём по содержанию: порознь о корне и об общем каталоге вместе не спрашивают.
+    $single = '--show-toplevel' -in $words -and '--git-common-dir' -in $words
+    # О чужой папке спрашивают через `-C`, о своей — просто так или через него же.
+    $about = if ($words[0] -ceq '-C') { $words[1] } else { $PWD.Path }
+    $StandStarts.Add(@{
+            caller = $StandCaller; here = $PWD.Path; about = $about; question = "$words"; single = $single
+        })
+    if ($single -and $StandTrouble -eq 'не запустился') { throw 'git не запустился' }
+    if ($single -and $StandTrouble -eq 'отказал') { $global:LASTEXITCODE = 128; return }
+    if ($single -and $StandTrouble -eq 'промолчал') { $global:LASTEXITCODE = 0; return }
+
+    $known = $words
+    if ($StandTrouble -eq 'старый') { $known = @($words | Where-Object { $_ -notlike '--path-format=*' }) }
+    $question = "$($PWD.Path)|$($known -join '|')"
+    if (-not $StandAnswers.ContainsKey($question)) {
+        $lines = @(& $StandGit @known 2>$null)
+        $StandAnswers[$question] = @{ lines = $lines; code = $LASTEXITCODE }
+    }
+    $lines = $StandAnswers[$question].lines
+    if ($known.Count -lt $words.Count) {
+        # Git до 2.31 не знает `--path-format`: печатает его обратно отдельной строкой, а каталоги
+        # называет так, как называл бы без него. Остальные слова вопроса дают по строке каждое.
+        $next = 0
+        $lines = @(foreach ($word in $words) {
+                if ($word -like '--path-format=*') { $word }
+                elseif ($word -eq 'HEAD' -or $word -match '^--(show|git|is)-') { $lines[$next++] }
+            })
+    }
+    $global:LASTEXITCODE = $StandAnswers[$question].code
+    return $lines
+}
+
+$callers = @{
+    served = { Test-ServedFolder -Path $folder }
+    main   = { Test-MainWorktree -Path $folder }
+    board  = { Get-BoardPath }
+    root   = { Get-TreeRoot }
+    keys   = { @(Get-CurrentKeys) -join ' ' }
+    prefix = { (Get-RepositoryPlace -Path $folder).Prefix }
+    # Сторожа настоящие и подключают библиотеку сами: для счёта запусков каждый — отдельный процесс.
+    start  = { "$(& (Join-Path $Scene.kit 'hooks/deliver-wave-board.ps1') -Stage Start)" -match 'застряло записей' }
+    commit = { "$(& (Join-Path $Scene.kit 'hooks/guard-claim-before-publish.ps1'))" -match 'поток не объявлялся' }
+}
+$steps = foreach ($step in $Scene.steps) {
+    if ($step.go) { Set-Location -LiteralPath $step.go }
+    $folder = if ($step.about) { $step.about } else { $PWD.Path }
+    $env:STAND_HOOK_CALL = @{ cwd = $PWD.Path; tool_input = @{ command = 'git commit -m x' } } | ConvertTo-Json
+    $answers = @{ folder = $folder }
+    foreach ($StandCaller in $step.ask) {
+        $answers[$StandCaller] = try { & $callers[$StandCaller] } catch { "отказ: $($_.Exception.Message)" }
+    }
+    $answers
+}
+return @{ steps = @($steps); starts = $StandStarts }
+"""
+
+# Кто спрашивает: функции библиотеки в одном процессе — и сторожа целиком, каждый сам себе процесс.
+LIBRARY_CALLERS = ("served", "main", "board", "root", "keys")
+GIT_PROCESSES = (LIBRARY_CALLERS, ("start",), ("commit",))
+EVERY_CALLER = (*LIBRARY_CALLERS, "prefix", "start", "commit")
+
+# Где стоит вкладка: здесь git отвечает на всё, о чём его спрашивают.
+ORDINARY_PLACES = (
+    "главная папка",
+    "подпапка главной папки",
+    "рабочее дерево",
+    "подпапка рабочего дерева",
+    "открепление от ветки",
+    "вложенный репозиторий",
+    "подпапка главной папки по ссылке",
+    "главная папка в другом регистре",
+)
+# А здесь — не на всё или ни на что: ветки ещё нет, рабочего дерева нет, репозитория нет.
+ODD_PLACES = ("ни одной фиксации", "служебный каталог git", "вне репозитория")
+
+GIT_TROUBLES = ("отказал", "промолчал", "не запустился", "старый")
+# В первом месте обязан заговорить сторож доставки, во втором — сторож фиксации.
+TROUBLED_PLACES = ("главная папка", "подпапка рабочего дерева")
+
+# Где лежит набор, когда не прямо в проекте, и откуда о нём судят.
+KIT_PLACES = ("в рабочем дереве", "по ссылке", "во вложенном репозитории", "вне репозиториев")
+KIT_JUDGED_FROM = ("главная папка", "рабочее дерево", "вложенный репозиторий", "хранилище наборов")
+# Набор во вложенном репозитории, а судят о папке, названной через `..` из него наружу: такой путь
+# подсказке при правке плана приходит как есть. Косые черты — обоих видов.
+KIT_LEFT_BY_DOTS = ("через `..`", "через `..` с прямой чертой")
+
+
+@dataclass
+class GitScene:
+    """Одна сцена стенда: ответы по шагам и все запуски git, которых они стоили."""
+
+    kit: Path
+    project: str
+    steps: list[dict[str, Any]]
+    starts: list[dict[str, Any]]
+
+    def about_here(self, callers: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Вопросы этих спрашивающих о той самой папке, где они стоят."""
+        return [
+            start
+            for start in self.starts
+            if start["caller"] in callers
+            and "rev-parse" in start["question"]
+            and folder_key(start["about"]) == folder_key(start["here"])
+        ]
+
+
+GitScenes = dict[tuple[str, ...], GitScene]
+
+
+def put_kit(folder: Path) -> Path:
+    """Копия комплекта без его проверок."""
+    ignored = shutil.ignore_patterns("__pycache__", "tests")
+    shutil.copytree(COORDINATION_DIR, folder, ignore=ignored)
+    return folder
+
+
+def put_stand_kit(folder: Path) -> Path:
+    """Копия комплекта, чьи сторожа берут вызов у стенда: стандартный ввод у оболочки на всех один."""
+    reader = put_kit(folder) / "lib" / "hook-io.ps1"
+    reader.write_text("function Read-HookInput { return $env:STAND_HOOK_CALL }\n", encoding="utf-8")
+    return folder
+
+
+def link_folder(link: Path, target: Path) -> bool:
+    """Ссылка на папку; False — здесь её не завести."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.fixture(scope="module")
+def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
+    """Все сцены раздела, сыгранные одной оболочкой. Какой-то нет — её здесь не собрать."""
+    assert pwsh
+    root = tmp_path_factory.mktemp("git-once")
+    home = stub_project(root, "home", profile_text())
+    tree = stream_worktree(home)
+    detached = home / ".claude" / "worktrees" / "wave9-detached"
+    git(home, "worktree", "add", "--detach", str(detached))
+    # Как подмодуль: `.git` — файл, а служебный каталог лежит внутри служебного каталога проекта.
+    nested = home / "vendor" / "nested"
+    apart = str(home / ".git" / "nested")
+    git(home, "init", "-b", "main", "--separate-git-dir", apart, str(nested))
+    who = ("-c", "user.email=test@example.com", "-c", "user.name=probe")
+    git(nested, *who, "commit", "--allow-empty", "-m", "first")
+    unborn = stub_project(root, "unborn", profile_text())
+    store = stub_project(root, "store", profile_text())
+    plain = root / "plain"
+    plain.mkdir()
+    board = home / ".git" / "wave-board" / "board.jsonl"
+    # С пустым реестром сторожа не дошли бы до списка рабочих деревьев.
+    put_claim(registry_dir(board), "neighbour", **open_claim(stand_tree("neighbour")))
+    board.write_text(board_line(to="feat/gone", at=now_minus(30)) + "\n", encoding="utf-8")
+
+    places = {
+        "главная папка": home,
+        "подпапка главной папки": subfolder_of(home),
+        "рабочее дерево": tree,
+        "подпапка рабочего дерева": subfolder_of(tree),
+        "открепление от ветки": detached,
+        "вложенный репозиторий": nested,
+        "ни одной фиксации": unborn,
+        "служебный каталог git": home / ".git",
+        "вне репозитория": plain,
+        "хранилище наборов": store,
+    }
+    if link_folder(root / "by-link", home):
+        places["подпапка главной папки по ссылке"] = subfolder_of(root / "by-link")
+    # Набор и проект, который среда назвала началом сессии.
+    kits = {
+        "в проекте": (put_stand_kit(home / KIT_INSIDE), ""),
+        "в рабочем дереве": (put_stand_kit(tree / KIT_INSIDE), ""),
+        "во вложенном репозитории": (put_stand_kit(nested / KIT_INSIDE), ""),
+        "вне репозиториев": (put_stand_kit(plain / "coordination"), str(tree)),
+    }
+    # Ссылка ведёт внутрь хранилища, а не в его корень: `.git` хранилища по пути через неё не видно.
+    linked = home / ".claude" / "skills" / "by-link"
+    if link_folder(linked, put_stand_kit(store / "skills" / "coordination").parent):
+        kits["по ссылке"] = (linked / "coordination", "")
+
+    names: list[tuple[str, ...]] = []
+    scenes: list[dict[str, Any]] = []
+
+    def play(name: tuple[str, ...], kit: str, *steps: dict[str, object], trouble: str = "") -> None:
+        folder, project = kits[kit]
+        names.append(name)
+        scenes.append(
+            {"kit": str(folder), "project": project, "trouble": trouble, "steps": list(steps)}
+        )
+
+    # Переходя в папку, оболочка может поправить регистр её имени, поэтому в другом она стартует.
+    shouted = home.with_name("HOME")
+    if shouted.exists():
+        play(("главная папка в другом регистре",), "в проекте", {"ask": EVERY_CALLER})
+    for place in (*ORDINARY_PLACES, *ODD_PLACES):
+        if place in places:
+            play((place,), "в проекте", {"go": str(places[place]), "ask": EVERY_CALLER})
+    for trouble in GIT_TROUBLES:
+        for place in TROUBLED_PLACES:
+            step = {"go": str(places[place]), "ask": EVERY_CALLER}
+            play((trouble, place), "в проекте", step, trouble=trouble)
+    for kit in KIT_PLACES:
+        if kit in kits:
+            for place in KIT_JUDGED_FROM:
+                play((kit, place), kit, {"go": str(places[place]), "ask": ["served"]})
+    for name, slash in zip(KIT_LEFT_BY_DOTS, (os.sep, "/")):
+        step = {"go": str(nested), "about": f"{nested}{slash}..", "ask": ["served"]}
+        play(("во вложенном репозитории", name), "во вложенном репозитории", step)
+    # Корень и имена потока процесс запоминает при первом вопросе, поэтому до перехода их не спрашивают.
+    by_path = ["served", "main", "prefix"]
+    play(
+        ("переход",),
+        "в проекте",
+        {"go": str(home), "ask": [*by_path, "board"]},
+        {"about": str(places["подпапка рабочего дерева"]), "ask": by_path},
+        {"go": str(nested), "ask": [*LIBRARY_CALLERS, "prefix"]},
+        {"about": str(home), "ask": by_path},
+        {"go": str(home), "ask": [*by_path, "board"]},
+    )
+
+    stand = root / "git-stand.ps1"
+    stand.write_text(GIT_STAND, encoding="utf-8")
+    asked = root / "scenes.json"
+    asked.write_text(json.dumps(scenes), encoding="utf-8")
+    env = hook_env(None)
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    env["CLAUDE_CONFIG_DIR"] = str(root / "claude-config")
+    done = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(stand), "-Scenes", str(asked)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(shouted if shouted.exists() else home),
+        env=env,
+        timeout=900,
+    )
+    assert done.returncode == 0, done.stderr
+    played = {}
+    for name, scene, said in zip(names, scenes, json.loads(done.stdout.strip().splitlines()[-1])):
+        assert "failure" not in said, f"сцена {name} сорвалась в самом стенде: {said['failure']}"
+        played[name] = GitScene(Path(scene["kit"]), scene["project"], said["steps"], said["starts"])
+    assert len(played) == len(scenes), done.stderr
+    return played
+
+
+def scene_of(scenes: GitScenes, *name: str) -> GitScene:
+    if name not in scenes:
+        pytest.skip(f"сцену «{', '.join(name)}» здесь не собрать: нет ссылок или регистр различают")
+    return scenes[name]
+
+
+@lru_cache(maxsize=None)
+def asked_apart(folder: str, *question: str) -> str:
+    """Отдельный вопрос к git из этой папки; пусто — git на него не ответил."""
+    done = subprocess.run(
+        ["git", "rev-parse", *question],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def shared_apart(folder: str) -> str:
+    """Общий служебный каталог репозитория, которому принадлежит папка, — для сравнения."""
+    return folder_key(asked_apart(folder, "--path-format=absolute", "--git-common-dir"))
+
+
+def answers_apart(folder: str, scene: GitScene) -> dict[str, object]:
+    """Что ответил бы каждый спрашивающий, задай он git собственный вопрос, как задавал прежде."""
+    shared = asked_apart(folder, "--git-common-dir")
+    own = asked_apart(folder, "--git-dir")
+    root = (asked_apart(folder, "--show-toplevel") or folder).replace("\\", "/").rstrip("/")
+    names = (asked_apart(folder, "--abbrev-ref", "HEAD"), root)
+    # Из главной папки git называет каталог относительно неё, и достраивают его от папки вкладки в том
+    # виде, в каком та себя знает: пришли по ссылке — по ссылке и останется.
+    board = Path(os.path.normpath(os.path.join(folder, shared)), "wave-board", "board.jsonl")
+    served = bool(shared) and shared_apart(folder) in (
+        shared_apart(str(scene.kit / "lib")),
+        shared_apart(scene.project) if scene.project else "",
+    )
+    own_key = folder_key(asked_apart(folder, "--path-format=absolute", "--git-dir"))
+    main = bool(own) and own_key == shared_apart(folder)
+    return {
+        "served": served,
+        "main": main,
+        "board": str(board) if shared else "отказ: не репозиторий git — доске волны негде лежать",
+        "root": root,
+        "keys": " ".join(dict.fromkeys(name.split("/")[-1].lower() for name in names if name)),
+        "prefix": asked_apart(folder, "--show-prefix"),
+        # Сводку застрявшего показывают, когда оба каталога НАЗВАНЫ одинаково, а не когда они один и
+        # тот же: в подпапке главной папки git называет их по-разному, и сводки там нет.
+        "start": served and own == shared,
+        "commit": served and not main,
+    }
+
+
+def assert_answers_as_apart(step: dict[str, Any], scene: GitScene) -> dict[str, object]:
+    """Сверяет всё, что спросили на этом шаге; возвращает верные ответы."""
+    apart = answers_apart(step["folder"], scene)
+    wrong = {
+        caller: f"{answer!r} вместо {apart[caller]!r}"
+        for caller, answer in step.items()
+        if caller != "folder" and answer != apart[caller]
+    }
+    assert not wrong, f"{step['folder']}: на отдельный вопрос git отвечает иначе: {wrong}"
+    return apart
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("place", [*ORDINARY_PLACES, *ODD_PLACES])
+def test_every_caller_gets_the_answer_its_own_question_would_give(
+    git_scenes: GitScenes, place: str
+) -> None:
+    """Каждый спрашивающий получает буква в букву то, что git сказал бы на его собственный вопрос.
+
+    Имя заявки, адрес доски, имена потока, «главная ли это папка» — всё выводится из этих ответов:
+    разойдись один, и вкладка потеряет свою заявку или почту, а сторож смолчит. Путь к доске ещё и
+    печатают, поэтому сверяется и вид пути. В трёх последних местах единый вопрос проваливается сам, а
+    на часть отдельных git там отвечает.
+    """
+    scene = scene_of(git_scenes, place)
+    [step] = scene.steps
+    assert set(step) == {"folder", *EVERY_CALLER}
+    assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("kit", KIT_PLACES)
+def test_the_kit_serves_the_repository_git_finds_for_it(git_scenes: GitScenes, kit: str) -> None:
+    """Чей набор, решает репозиторий, который git находит для ПАПКИ НАБОРА, а не вид пути к ней.
+
+    Набор ставят в проект и ссылкой, а лежит он при этом в чужом хранилище. Ближайший вверх по такому
+    пути `.git` — проекта, и поверь ему сторож, он взялся бы за проект, которому не служит. Набор во
+    вложенном репозитории — та же ошибка с другой стороны: путь к нему начинается с корня проекта.
+    """
+    judged = {}
+    dotted = KIT_LEFT_BY_DOTS if kit == "во вложенном репозитории" else ()
+    for place in (*KIT_JUDGED_FROM, *dotted):
+        scene = scene_of(git_scenes, kit, place)
+        [step] = scene.steps
+        judged[place] = assert_answers_as_apart(step, scene)["served"]
+    assert set(judged.values()) == {True, False}, (
+        f"сцена собрана неверно, судить не о чем: {judged}"
+    )
+
+
+@needs_pwsh
+@needs_git
+def test_an_answer_about_one_folder_is_never_given_for_another(git_scenes: GitScenes) -> None:
+    """Ответ git принадлежит папке, а не процессу: процесс спрашивает о разных папках и переходит.
+
+    Подсказка при правке плана спрашивает о папке плана, потом о папке вкладки — и переходит в первую.
+    Ответь ей git за одну папку словами о другой — доска, маячок и имена были бы чужими.
+    """
+    scene = scene_of(git_scenes, "переход")
+    folders = [step["folder"] for step in scene.steps]
+    assert len(set(folders)) == 3 and folders[0] == folders[3] == folders[4], folders
+    for step in scene.steps:
+        assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("place", TROUBLED_PLACES)
+@pytest.mark.parametrize("trouble", GIT_TROUBLES)
+def test_when_the_single_question_fails_the_separate_ones_are_asked(
+    git_scenes: GitScenes, trouble: str, place: str
+) -> None:
+    """Единый вопрос не удался — каждый спрашивает своё, как прежде, и ответ остаётся верным.
+
+    Не удаться он может по-разному: git вышел с ошибкой, промолчал, не запустился вовсе или он старый
+    и печатает незнакомый ключ обратно — тогда строк больше, чем спрошено, а каталоги названы
+    относительно папки. Исключение отсюда выключило бы сторожа без единого слова, поэтому сверяются и
+    сами сторожа. Неудачу помнят так же, как ответ: переспрашивай её каждый — и запусков стало бы
+    больше, чем до единого вопроса.
+    """
+    scene = scene_of(git_scenes, trouble, place)
+    for process in GIT_PROCESSES:
+        asked = scene.about_here(process)
+        assert [one["single"] for one in asked].count(True) == 1, (
+            f"{'/'.join(process)}: единый вопрос должен быть задан один раз, а о своей папке "
+            f"спрашивали так: {[one['question'] for one in asked]}"
+        )
+    [step] = scene.steps
+    assert_answers_as_apart(step, scene)
+
+
+@needs_pwsh
+@needs_git
+@pytest.mark.parametrize("process", GIT_PROCESSES, ids="/".join)
+def test_a_process_asks_git_about_its_own_folder_once(
+    git_scenes: GitScenes, process: tuple[str, ...]
+) -> None:
+    """Где git отвечает на всё, процесс спрашивает его о своей папке один раз, кто бы ни спросил.
+
+    Вопросы о чужих папках — где лежит набор, какой проект назвала среда — сюда не входят: их число
+    зависит от того, как набор поставлен.
+    """
+    asked = {
+        place: [one["question"] for one in git_scenes[(place,)].about_here(process)]
+        for place in ORDINARY_PLACES
+        if (place,) in git_scenes
+    }
+    assert all(asked.values()), f"о своей папке не спросили вовсе — счёт ничего не значит: {asked}"
+    extra = {place: questions for place, questions in asked.items() if len(questions) > 1}
+    assert not extra, f"о своей папке git спросили больше одного раза: {extra}"
+
+
+def git_starts(trace: Path) -> list[str]:
+    """Запуски git по порядку: о каждом git сам пишет в папку следа."""
+    starts = []
+    for path in sorted(trace.iterdir()):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            # Косая черта в номере — git, который запустил сам git: сторож за него не в ответе.
+            if event["event"] == "start" and "/" not in event["sid"]:
+                starts.append(" ".join(event["argv"][1:]))
+    return starts
+
+
+@needs_pwsh
+@needs_git
+@ISOLATED_GIT
+@pytest.mark.parametrize(
+    "run, most",
+    [
+        # Единый вопрос и список рабочих деревьев.
+        ("ход вкладки", 2),
+        # Ещё два вопроса об origin: профиль называет домашний репозиторий.
+        ("начало сессии", 4),
+        ("фиксация", 4),
+    ],
+)
+def test_a_guard_run_starts_git_a_bounded_number_of_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str, most: int
+) -> None:
+    """Сторож запускает git не больше отведённого числа раз: прежде выходило 7, 11 и 9.
+
+    Считаются запуски, а не время, и всё настоящее: сторож — отдельный процесс, набор лежит в проекте,
+    как его ставят. Предел, а не точное число: меньше запусков — не поломка. Запаса в нём нет, потому
+    что сцена обычная. Лишний запуск законен там, где единому вопросу не ответить (ни одной фиксации,
+    git старше 2.31), где набор лежит не в том дереве, что вкладка, и где пора пересчитать тронутые
+    файлы, — ничего этого здесь нет.
+
+    Онемевший сторож git почти не запускает, поэтому каждый обязан ещё и сказать своё.
+    """
+    project = clone_with_origin(tmp_path, "home", HOME_ORIGIN)
+    put_kit(project / KIT_INSIDE)
+    tree = stream_worktree(project)
+    board = project / ".git" / "wave-board" / "board.jsonl"
+    # Своя заявка доводит сторожа до имён потока и списка рабочих деревьев. Сторожу фиксации она нужна
+    # сданной: с открытой он промолчал бы. Тронутые файлы пересчитаны «завтра» — пересчёта не будет.
+    state = "released" if run == "фиксация" else "open"
+    own = open_claim(str(tree), branch="feat/wave9-tree", state=state, files_at=hours_ago(-24))
+    put_claim(registry_dir(board), "own", **own)
+    mail = [
+        board_line(to="feat/wave9-tree", title="находка этой ветке"),
+        board_line(id="aaaa0002", to="feat/gone", title="находка в никуда", at=now_minus(30)),
+    ]
+    board.write_text("\n".join(mail) + "\n", encoding="utf-8")
+    where, script, args, words = {
+        "ход вкладки": (tree, DELIVER, ("-Stage", "Prompt"), "находка этой ветке"),
+        "начало сессии": (project, DELIVER, ("-Stage", "Start"), "находка в никуда"),
+        "фиксация": (tree, CLAIM_GUARD, (), "больше не ведётся"),
+    }[run]
+    call = {
+        "session_id": "s-count",
+        "cwd": str(where),
+        "tool_input": {"command": 'git commit -m "x"'},
+    }
+    trace = tmp_path / "git-trace"
+    trace.mkdir()
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    monkeypatch.delenv("GIT_TRACE2_PARENT_SID", raising=False)
+
+    done = run_hook(where / KIT_INSIDE / "hooks" / script.name, where, call, where, *args)
+
+    assert done.returncode == 0, done.stderr
+    assert words in done.stdout, f"сторож не сказал своего, счёт ничего не значит: {done.stdout!r}"
+    starts = git_starts(trace)
+    assert starts, "git не оставил следа — считать нечего"
+    assert len(starts) <= most, (
+        f"{run}: git запущен раз: {len(starts)}, а отведено {most}:\n  " + "\n  ".join(starts)
     )

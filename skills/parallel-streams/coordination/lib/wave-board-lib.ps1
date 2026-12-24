@@ -26,6 +26,91 @@ The file does nothing by itself: it only declares functions.
 # visible in one place.
 . (Join-Path $PSScriptRoot 'tab-titles.ps1')
 
+function Get-GitMarkerFolder {
+    param([string]$Path)
+    # The nearest folder upwards (the folder itself included) that holds `.git` — by the disk, with no
+    # git start. That is how git itself looks for a repository, so two folders with one answer share
+    # one repository.
+    #
+    # ‼️ Empty means "the disk can't tell", not "there is no repository": the caller then asks git.
+    # Hence the refusals. From a linked folder git climbs from its real location, not from where the
+    # link stands. And a folder with its own `HEAD` may be a git directory, which git would take for a
+    # repository before it ever reached the `.git` above it. The same for a path with a `..` part:
+    # climbing by text would go from it not up but down. Removing `..` from the text is no good either —
+    # on Linux and macOS `link/..` is the parent of wherever the link leads.
+    if (-not $Path -or -not [System.IO.Path]::IsPathFullyQualified($Path)) { return '' }
+    if ($Path -match '(^|[\\/])\.\.([\\/]|$)') { return '' }
+    try {
+        $dir = $Path
+        while ($dir) {
+            # In a worktree `.git` is a file, not a directory.
+            $marker = [System.IO.Path]::Combine($dir, '.git')
+            if ([System.IO.Directory]::Exists($marker) -or [System.IO.File]::Exists($marker)) { return $dir }
+            if ([System.IO.File]::Exists([System.IO.Path]::Combine($dir, 'HEAD'))) { return '' }
+            if ([System.IO.File]::GetAttributes($dir) -band [System.IO.FileAttributes]::ReparsePoint) { return '' }
+            $dir = [System.IO.Path]::GetDirectoryName($dir)
+        }
+    } catch {
+        return ''
+    }
+    return ''
+}
+
+# git's answers by the folder asked from; `$null` — the single question failed there. Folder names are
+# compared letter for letter: an ordinary PowerShell set would merge folders differing only in case.
+$script:WaveBoardGitAnswers = [System.Collections.Generic.Dictionary[string, object]]::new()
+
+function Get-GitAnswers {
+    param([string]$Path = $PWD.ProviderPath)
+    # Everything the kit asks git about the CURRENT folder — in one start. The delivery hook is called
+    # on every user message, and on a busy machine every git start waits for both the processor and the
+    # antivirus: asked one by one, these questions cost it about as much as reading the whole registry.
+    #
+    # ‼️ `$null` — the single question gave no answer, and the caller must ask its OWN, former one. It
+    # is not "there is no repository": in a repository without a single commit git fails on the branch
+    # name, yet names the root and the git directories when asked for them separately. Asked about
+    # another folder — `$null` too.
+    #
+    # The answer is remembered for the FOLDER, not for the process: the nudge hook changes the current
+    # folder as it goes. A failure is remembered too, otherwise the single question would be added to
+    # each of the former ones.
+    $here = $PWD.ProviderPath
+    if (-not [string]::Equals($Path, $here)) { return $null }
+    if (-not $script:WaveBoardGitAnswers.ContainsKey($here)) {
+        $script:WaveBoardGitAnswers[$here] = $null
+        # No marker in sight — there will almost certainly be no full answer, and the extra start would
+        # fall on every move of a tab that stepped into a plain folder.
+        if (-not (Get-GitMarkerFolder -Path $here)) { return $null }
+        try {
+            # ‼️ The git directories are asked for TWICE, and the order is not accidental:
+            # `--path-format` affects what stands after it. First — the way git names them itself (from
+            # the main folder's root that is `.git`), then — canonically. Both forms are needed: the
+            # first builds the board path a human sees, the second compares repositories.
+            $said = @(& git rev-parse --abbrev-ref HEAD --show-toplevel --show-prefix --git-dir `
+                    --git-common-dir --path-format=absolute --git-dir --git-common-dir 2>$null)
+            # ‼️ Exactly seven lines, with a full path where the root belongs: otherwise the answers
+            # would shift and a foreign line would pass for the tree's root. Git older than 2.31 prints
+            # the unknown `--path-format` back as an extra line; about the branch, when the name `HEAD`
+            # is ambiguous in the repository, git prints nothing and exits with success; a line break
+            # in a folder's name splits an answer in two.
+            if ($LASTEXITCODE -eq 0 -and $said.Count -eq 7 -and [System.IO.Path]::IsPathRooted($said[1])) {
+                $script:WaveBoardGitAnswers[$here] = [pscustomobject]@{
+                    Branch            = $said[0]
+                    TopLevel          = $said[1]
+                    Prefix            = $said[2]
+                    GitDir            = $said[3]
+                    CommonDir         = $said[4]
+                    AbsoluteGitDir    = $said[5]
+                    AbsoluteCommonDir = $said[6]
+                }
+            }
+        } catch {
+            # Silent: the caller asks its own question next and sorts out the reason itself.
+        }
+    }
+    return $script:WaveBoardGitAnswers[$here]
+}
+
 function Get-BoardPath {
     param([string]$Override)
     if ($Override) { return $Override }
@@ -33,8 +118,11 @@ function Get-BoardPath {
     # branches (so it can't get stuck inside someone else's claim), and survives the worktree
     # being deleted along with the closed session.
     # From the main folder git answers with a relative path; from a worktree, an absolute one.
-    $common = (& git rev-parse --git-common-dir 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $common) { throw 'not a git repository — the wave board has nowhere to live' }
+    $known = Get-GitAnswers
+    $common = if ($known) { $known.CommonDir } else { & git rev-parse --git-common-dir 2>$null }
+    if ((-not $known -and $LASTEXITCODE -ne 0) -or -not $common) {
+        throw 'not a git repository — the wave board has nowhere to live'
+    }
     $common = $common.Trim()
     if (-not [System.IO.Path]::IsPathRooted($common)) { $common = Join-Path $PWD $common }
     return Join-Path (Resolve-Path $common).Path 'wave-board/board.jsonl'
@@ -82,8 +170,9 @@ function Get-CurrentKeys {
     if ($null -ne $script:WaveBoardCurrentKeys) { return $script:WaveBoardCurrentKeys }
     $keys = [System.Collections.Generic.List[string]]::new()
     try {
-        $branch = (& git rev-parse --abbrev-ref HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $branch) { $keys.Add((Get-StreamKey -Raw $branch.Trim())) }
+        $known = Get-GitAnswers
+        $branch = if ($known) { $known.Branch } else { & git rev-parse --abbrev-ref HEAD 2>$null }
+        if (($known -or $LASTEXITCODE -eq 0) -and $branch) { $keys.Add((Get-StreamKey -Raw $branch.Trim())) }
     } catch {
         # Detached HEAD or a broken git — the second key is enough.
     }
@@ -703,8 +792,9 @@ function Get-TreeRoot {
     if (-not $script:WaveBoardTreeRootAsked) {
         $script:WaveBoardTreeRootAsked = $true
         try {
-            $top = @(& git rev-parse --show-toplevel 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $top.Count -gt 0 -and $top[0]) {
+            $known = Get-GitAnswers
+            $top = @(if ($known) { $known.TopLevel } else { & git rev-parse --show-toplevel 2>$null })
+            if (($known -or $LASTEXITCODE -eq 0) -and $top.Count -gt 0 -and $top[0]) {
                 $script:WaveBoardTreeRoot = ("$($top[0])".Trim() -replace '\\', '/').TrimEnd('/')
             } else {
                 $script:WaveBoardTreeRootReason = "git did not name the worktree root (exit code $LASTEXITCODE)"
@@ -793,8 +883,14 @@ function Get-RepositoryPlace {
     if (-not $Path) { return $none }
     try {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $none }
-        $answer = @(& git -C $Path rev-parse --show-prefix --path-format=absolute --git-common-dir 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $answer.Count -eq 0) { return $none }
+        $known = Get-GitAnswers -Path $Path
+        $answer = @(if ($known) {
+                $known.Prefix
+                $known.AbsoluteCommonDir
+            } else {
+                & git -C $Path rev-parse --show-prefix --path-format=absolute --git-common-dir 2>$null
+            })
+        if ((-not $known -and $LASTEXITCODE -ne 0) -or $answer.Count -eq 0) { return $none }
         $dir = "$($answer[-1])".Trim()
         if (-not $dir) { return $none }
         if (-not [System.IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $Path $dir }
@@ -834,15 +930,21 @@ function Test-MainWorktree {
     # of them would count as a subfolder of the main folder. Git answers from the folder itself, so a
     # worktree nested in the main folder, and any folder below it, stays a worktree.
     #
-    # One git start, read the way `Get-RepositoryPlace` reads its own: git older than 2.31 does not
-    # know `--path-format` and prints it back as a line of its own, so the two directories are the
-    # LAST two lines; there git may name them relative to the folder asked, and a relative answer is
-    # completed from that folder.
+    # At most one git start, and the answer is read the way `Get-RepositoryPlace` reads its own: git
+    # older than 2.31 does not know `--path-format` and prints it back as a line of its own, so the two
+    # directories are the LAST two lines; there git may name them relative to the folder asked, and a
+    # relative answer is completed from that folder.
     if (-not $Path) { return $false }
     try {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
-        $answer = @(& git -C $Path rev-parse --path-format=absolute --git-dir --git-common-dir 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $answer.Count -lt 2) { return $false }
+        $known = Get-GitAnswers -Path $Path
+        $answer = @(if ($known) {
+                $known.AbsoluteGitDir
+                $known.AbsoluteCommonDir
+            } else {
+                & git -C $Path rev-parse --path-format=absolute --git-dir --git-common-dir 2>$null
+            })
+        if ((-not $known -and $LASTEXITCODE -ne 0) -or $answer.Count -lt 2) { return $false }
         $own = "$($answer[-2])".Trim()
         $shared = "$($answer[-1])".Trim()
         if (-not $own -or -not $shared) { return $false }
@@ -882,6 +984,14 @@ function Test-ServedFolder {
     $here = Get-SharedGitDirKey -Path $Path
     if (-not $here) { return $false }
     # `$PSScriptRoot` here is this library's own folder, inside the same copy as the hooks.
+    #
+    # Usually the kit lies in the same tree the tab stands in, and that is visible with no git start:
+    # both folders have one nearest `.git`. ‼️ The disk may answer only "yes": a kit in another
+    # worktree of the same repository is ours too, and `.git` there is its own. Letter case does not
+    # count only on Windows — on other systems folders differing only in case may be two repositories.
+    $marker = Get-GitMarkerFolder -Path $Path
+    $letters = if ($IsWindows) { 'OrdinalIgnoreCase' } else { 'Ordinal' }
+    if ($marker -and [string]::Equals($marker, (Get-GitMarkerFolder -Path $PSScriptRoot), $letters)) { return $true }
     if ($here -eq (Get-SharedGitDirKey -Path $PSScriptRoot)) { return $true }
     $project = [string]$env:CLAUDE_PROJECT_DIR
     if ($project -and $here -eq (Get-SharedGitDirKey -Path $project)) { return $true }

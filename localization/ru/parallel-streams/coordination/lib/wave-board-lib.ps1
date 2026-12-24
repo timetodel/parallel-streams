@@ -21,14 +21,98 @@
 # своя граница, и всё, что из журнала берётся, должно быть видно в одном месте.
 . (Join-Path $PSScriptRoot 'tab-titles.ps1')
 
+function Get-GitMarkerFolder {
+    param([string]$Path)
+    # Ближайшая вверх от папки (с неё самой), где лежит `.git`, — по диску, без запуска git. Так ищет
+    # репозиторий и он сам, поэтому у двух папок с одним ответом и репозиторий один.
+    #
+    # ‼️ Пусто — это «по диску не скажешь», а не «репозитория нет»: вызывающий тогда спрашивает git.
+    # Отсюда и отказы. Из папки-ссылки git уходит вверх от настоящего её места, а не от того, где
+    # стоит ссылка. А папка со своим `HEAD` бывает служебным каталогом, и его git принял бы за
+    # репозиторий раньше, чем дошёл бы до `.git` над ним. Так же и путь с частью `..`: подъём по тексту
+    # пошёл бы от неё не вверх, а вниз. Убрать `..` из текста тоже нельзя — в Linux и macOS `ссылка/..`
+    # это родитель того, куда ссылка ведёт.
+    if (-not $Path -or -not [System.IO.Path]::IsPathFullyQualified($Path)) { return '' }
+    if ($Path -match '(^|[\\/])\.\.([\\/]|$)') { return '' }
+    try {
+        $dir = $Path
+        while ($dir) {
+            # В рабочем дереве `.git` — файл, а не каталог.
+            $marker = [System.IO.Path]::Combine($dir, '.git')
+            if ([System.IO.Directory]::Exists($marker) -or [System.IO.File]::Exists($marker)) { return $dir }
+            if ([System.IO.File]::Exists([System.IO.Path]::Combine($dir, 'HEAD'))) { return '' }
+            if ([System.IO.File]::GetAttributes($dir) -band [System.IO.FileAttributes]::ReparsePoint) { return '' }
+            $dir = [System.IO.Path]::GetDirectoryName($dir)
+        }
+    } catch {
+        return ''
+    }
+    return ''
+}
+
+# Ответы git по папкам, из которых спрашивали; `$null` — единый вопрос там не удался. Имена папок
+# сравниваются буква в букву: обычный набор PowerShell свёл бы воедино папки, разные лишь регистром.
+$script:WaveBoardGitAnswers = [System.Collections.Generic.Dictionary[string, object]]::new()
+
+function Get-GitAnswers {
+    param([string]$Path = $PWD.ProviderPath)
+    # Всё, что набор спрашивает у git о ТЕКУЩЕЙ папке, — за один запуск. Сторож доставки зовётся на
+    # каждом сообщении человека, а на занятой машине каждый старт git ждёт и процессора, и антивируса:
+    # заданные порознь, эти вопросы стоили ему сопоставимо со всем чтением реестра.
+    #
+    # ‼️ `$null` — единый вопрос ответа не дал, и вызывающий обязан задать СВОЙ, прежний. Это не
+    # «репозитория нет»: в репозитории без единой фиксации git срывается на имени ветки, а корень и
+    # служебные каталоги, спрошенные порознь, называет. Спросили про другую папку — тоже `$null`.
+    #
+    # Ответ помнится за ПАПКОЙ, а не за процессом: сторож-подсказка меняет текущую папку на ходу.
+    # Неудача помнится тоже, иначе единый вопрос добавлялся бы к каждому из прежних.
+    $here = $PWD.ProviderPath
+    if (-not [string]::Equals($Path, $here)) { return $null }
+    if (-not $script:WaveBoardGitAnswers.ContainsKey($here)) {
+        $script:WaveBoardGitAnswers[$here] = $null
+        # Маркера не видно — полного ответа почти наверняка не будет, а лишний запуск достался бы
+        # каждому ходу вкладки, шагнувшей в простую папку.
+        if (-not (Get-GitMarkerFolder -Path $here)) { return $null }
+        try {
+            # ‼️ Служебные каталоги спрашиваем ДВАЖДЫ, и порядок не случаен: `--path-format` действует
+            # на то, что стоит после него. Сначала — как git называет их сам (из корня главной папки
+            # это `.git`), потом — канонически. Нужны обе формы: по первой строится путь доски, который
+            # видит человек, по второй сравниваются репозитории.
+            $said = @(& git rev-parse --abbrev-ref HEAD --show-toplevel --show-prefix --git-dir `
+                    --git-common-dir --path-format=absolute --git-dir --git-common-dir 2>$null)
+            # ‼️ Строк ровно семь, и на месте корня — полный путь: иначе ответы съехали бы, и чужая
+            # строка сошла бы за корень дерева. Git старше 2.31 печатает незнакомый `--path-format`
+            # обратно лишней строкой; о ветке, когда имя `HEAD` в репозитории неоднозначно, git не
+            # печатает ничего и выходит с кодом успеха; перевод строки в имени папки делит ответ надвое.
+            if ($LASTEXITCODE -eq 0 -and $said.Count -eq 7 -and [System.IO.Path]::IsPathRooted($said[1])) {
+                $script:WaveBoardGitAnswers[$here] = [pscustomobject]@{
+                    Branch            = $said[0]
+                    TopLevel          = $said[1]
+                    Prefix            = $said[2]
+                    GitDir            = $said[3]
+                    CommonDir         = $said[4]
+                    AbsoluteGitDir    = $said[5]
+                    AbsoluteCommonDir = $said[6]
+                }
+            }
+        } catch {
+            # Молчим: вызывающий следом задаст свой вопрос, и с причиной разберётся он.
+        }
+    }
+    return $script:WaveBoardGitAnswers[$here]
+}
+
 function Get-BoardPath {
     param([string]$Override)
     if ($Override) { return $Override }
     # Общий каталог, а не свой у рабочего дерева: он один на все деревья, лежит вне веток (в чужую
     # заявку запись не попадёт) и переживает удаление дерева вместе с закрытой вкладкой.
     # Из главной папки git отвечает относительным путём, из рабочего дерева — абсолютным.
-    $common = (& git rev-parse --git-common-dir 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $common) { throw 'не репозиторий git — доске волны негде лежать' }
+    $known = Get-GitAnswers
+    $common = if ($known) { $known.CommonDir } else { & git rev-parse --git-common-dir 2>$null }
+    if ((-not $known -and $LASTEXITCODE -ne 0) -or -not $common) {
+        throw 'не репозиторий git — доске волны негде лежать'
+    }
     $common = $common.Trim()
     if (-not [System.IO.Path]::IsPathRooted($common)) { $common = Join-Path $PWD $common }
     return Join-Path (Resolve-Path $common).Path 'wave-board/board.jsonl'
@@ -74,8 +158,9 @@ function Get-CurrentKeys {
     if ($null -ne $script:WaveBoardCurrentKeys) { return $script:WaveBoardCurrentKeys }
     $keys = [System.Collections.Generic.List[string]]::new()
     try {
-        $branch = (& git rev-parse --abbrev-ref HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $branch) { $keys.Add((Get-StreamKey -Raw $branch.Trim())) }
+        $known = Get-GitAnswers
+        $branch = if ($known) { $known.Branch } else { & git rev-parse --abbrev-ref HEAD 2>$null }
+        if (($known -or $LASTEXITCODE -eq 0) -and $branch) { $keys.Add((Get-StreamKey -Raw $branch.Trim())) }
     } catch {
         # Открепление от ветки или сорванный git — второго ключа хватит.
     }
@@ -656,8 +741,9 @@ function Get-TreeRoot {
     if (-not $script:WaveBoardTreeRootAsked) {
         $script:WaveBoardTreeRootAsked = $true
         try {
-            $top = @(& git rev-parse --show-toplevel 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $top.Count -gt 0 -and $top[0]) {
+            $known = Get-GitAnswers
+            $top = @(if ($known) { $known.TopLevel } else { & git rev-parse --show-toplevel 2>$null })
+            if (($known -or $LASTEXITCODE -eq 0) -and $top.Count -gt 0 -and $top[0]) {
                 $script:WaveBoardTreeRoot = ("$($top[0])".Trim() -replace '\\', '/').TrimEnd('/')
             } else {
                 $script:WaveBoardTreeRootReason = "git не назвал корня рабочего дерева (код $LASTEXITCODE)"
@@ -743,8 +829,14 @@ function Get-RepositoryPlace {
     if (-not $Path) { return $none }
     try {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $none }
-        $answer = @(& git -C $Path rev-parse --show-prefix --path-format=absolute --git-common-dir 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $answer.Count -eq 0) { return $none }
+        $known = Get-GitAnswers -Path $Path
+        $answer = @(if ($known) {
+                $known.Prefix
+                $known.AbsoluteCommonDir
+            } else {
+                & git -C $Path rev-parse --show-prefix --path-format=absolute --git-common-dir 2>$null
+            })
+        if ((-not $known -and $LASTEXITCODE -ne 0) -or $answer.Count -eq 0) { return $none }
         $dir = "$($answer[-1])".Trim()
         if (-not $dir) { return $none }
         if (-not [System.IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $Path $dir }
@@ -784,15 +876,21 @@ function Test-MainWorktree {
     # пути каждое из них сочлось бы подпапкой главной. Git отвечает из самой папки, поэтому дерево,
     # вложенное в главную папку, и любая папка ниже него остаются деревом.
     #
-    # Один запуск git, и ответ читается так же, как свой читает `Get-RepositoryPlace`: git старше
-    # 2.31 не знает `--path-format` и печатает его обратно отдельной строкой, поэтому оба каталога —
-    # две ПОСЛЕДНИЕ строки; там git может назвать их относительно папки, из которой спросили, и
-    # относительный ответ достраиваем от той же папки.
+    # Не больше одного запуска git, и ответ читается так же, как свой читает `Get-RepositoryPlace`:
+    # git старше 2.31 не знает `--path-format` и печатает его обратно отдельной строкой, поэтому оба
+    # каталога — две ПОСЛЕДНИЕ строки; там git может назвать их относительно папки, из которой
+    # спросили, и относительный ответ достраиваем от той же папки.
     if (-not $Path) { return $false }
     try {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
-        $answer = @(& git -C $Path rev-parse --path-format=absolute --git-dir --git-common-dir 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $answer.Count -lt 2) { return $false }
+        $known = Get-GitAnswers -Path $Path
+        $answer = @(if ($known) {
+                $known.AbsoluteGitDir
+                $known.AbsoluteCommonDir
+            } else {
+                & git -C $Path rev-parse --path-format=absolute --git-dir --git-common-dir 2>$null
+            })
+        if ((-not $known -and $LASTEXITCODE -ne 0) -or $answer.Count -lt 2) { return $false }
         $own = "$($answer[-2])".Trim()
         $shared = "$($answer[-1])".Trim()
         if (-not $own -or -not $shared) { return $false }
@@ -832,6 +930,14 @@ function Test-ServedFolder {
     $here = Get-SharedGitDirKey -Path $Path
     if (-not $here) { return $false }
     # `$PSScriptRoot` здесь — папка самой библиотеки, в той же копии, что и сторожа.
+    #
+    # Обычно набор лежит в том же дереве, где стоит вкладка, и это видно без запуска git: ближайший
+    # `.git` у обеих папок один. ‼️ Диск вправе ответить только «да»: набор в другом рабочем дереве
+    # того же репозитория тоже наш, а `.git` там свой. Регистр букв не в счёт только на Windows — в
+    # других системах папки, разные лишь регистром, могут быть двумя репозиториями.
+    $marker = Get-GitMarkerFolder -Path $Path
+    $letters = if ($IsWindows) { 'OrdinalIgnoreCase' } else { 'Ordinal' }
+    if ($marker -and [string]::Equals($marker, (Get-GitMarkerFolder -Path $PSScriptRoot), $letters)) { return $true }
     if ($here -eq (Get-SharedGitDirKey -Path $PSScriptRoot)) { return $true }
     $project = [string]$env:CLAUDE_PROJECT_DIR
     if ($project -and $here -eq (Get-SharedGitDirKey -Path $project)) { return $true }
