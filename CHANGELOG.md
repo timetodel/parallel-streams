@@ -3,6 +3,16 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.22.1] — 2026-12-24
+
+### Fixed
+
+- **The kit's tests pass the lint of a project that vendors them.** 1.22.0 brought five places in
+  each tree that ruff's `B905` and `UP033` refuse, so a project that lints its copy of the kit with
+  its own rules went red on a plain update. The same happened with 1.20.2. This repository checked
+  only the formatting of the kit; now its own run lints both copies too. The hooks and the tool are
+  the same as in 1.22.0.
+
 ## [1.22.0] — 2026-12-24
 
 ### Changed

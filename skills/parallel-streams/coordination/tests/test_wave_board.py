@@ -31,6 +31,7 @@ trees and used to skip itself in exactly the state that exposed the defect.
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import json
 import os
@@ -42,7 +43,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -11922,7 +11923,7 @@ def assert_same_reading(got: Reading, full: Reading, scene: str) -> None:
     assert order == [entry["claim"] for entry in full.picture], f"{scene}: a different claim list"
     differences = [
         f"{theirs['claim']}, {name}: {mine.get(name)} instead of {theirs.get(name)}"
-        for mine, theirs in zip(got.picture, full.picture)
+        for mine, theirs in zip_longest(got.picture, full.picture)
         for name in {**theirs, **mine}
         if mine.get(name) != theirs.get(name)
     ]
@@ -12482,7 +12483,7 @@ def test_a_cached_entry_of_another_shape_is_no_cache(
     assert untouched.opened == [], "a good file wasn't believed — the rest says nothing about harm"
     assert len(damaged) > 10, f"suspiciously few stored fields: {list(files)}"
     faults = []
-    for (harm, put), got in zip(list(files.items())[1:], damaged):
+    for (harm, put), got in zip_longest(list(files.items())[1:], damaged):
         if got.refusal or got.picture != full.picture:
             faults.append(f"{harm}: A DIFFERENT ANSWER {got.refusal}")
         elif sorted(got.opened) != names:
@@ -13920,7 +13921,7 @@ KIT_PLACES = ("in a worktree", "through a link", "in a nested repository", "outs
 KIT_JUDGED_FROM = ("main folder", "worktree", "nested repository", "kit store")
 # The kit is in the nested repository, and the folder judged is named through `..` out of it: such a
 # path reaches the plan-edit nudge as it is. Slashes of both kinds.
-KIT_LEFT_BY_DOTS = ("through `..`", "through `..` with a forward slash")
+KIT_LEFT_BY_DOTS = {"through `..`": os.sep, "through `..` with a forward slash": "/"}
 
 
 @dataclass
@@ -14050,7 +14051,7 @@ def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
         if kit in kits:
             for place in KIT_JUDGED_FROM:
                 play((kit, place), kit, {"go": str(places[place]), "ask": ["served"]})
-    for name, slash in zip(KIT_LEFT_BY_DOTS, (os.sep, "/")):
+    for name, slash in KIT_LEFT_BY_DOTS.items():
         step = {"go": str(nested), "about": f"{nested}{slash}..", "ask": ["served"]}
         play(("in a nested repository", name), "in a nested repository", step)
     # The process remembers root and stream names on the first question: not asked before the move.
@@ -14083,7 +14084,9 @@ def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
     )
     assert done.returncode == 0, done.stderr
     played = {}
-    for name, scene, said in zip(names, scenes, json.loads(done.stdout.strip().splitlines()[-1])):
+    answers = json.loads(done.stdout.strip().splitlines()[-1])
+    assert len(answers) == len(scenes), done.stderr
+    for name, scene, said in zip_longest(names, scenes, answers):
         assert "failure" not in said, f"scene {name} broke in the stand itself: {said['failure']}"
         played[name] = GitScene(Path(scene["kit"]), scene["project"], said["steps"], said["starts"])
     assert len(played) == len(scenes), done.stderr
@@ -14096,7 +14099,7 @@ def scene_of(scenes: GitScenes, *name: str) -> GitScene:
     return scenes[name]
 
 
-@lru_cache(maxsize=None)
+@functools.cache
 def asked_apart(folder: str, *question: str) -> str:
     """A separate question to git from this folder; empty — git didn't answer it."""
     done = subprocess.run(

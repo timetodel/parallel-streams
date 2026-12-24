@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -11500,7 +11501,7 @@ def assert_same_reading(got: Reading, full: Reading, scene: str) -> None:
     assert order == [entry["заявка"] for entry in full.picture], f"{scene}: список заявок другой"
     differences = [
         f"{theirs['заявка']}, {name}: {mine.get(name)} вместо {theirs.get(name)}"
-        for mine, theirs in zip(got.picture, full.picture)
+        for mine, theirs in zip_longest(got.picture, full.picture)
         for name in {**theirs, **mine}
         if mine.get(name) != theirs.get(name)
     ]
@@ -12046,7 +12047,7 @@ def test_a_cached_entry_of_another_shape_is_no_cache(
     assert untouched.opened == [], "годному файлу не поверили — остальное ничего не говорит о порче"
     assert len(damaged) > 10, f"хранимых полей подозрительно мало: {list(files)}"
     faults = []
-    for (harm, put), got in zip(list(files.items())[1:], damaged):
+    for (harm, put), got in zip_longest(list(files.items())[1:], damaged):
         if got.refusal or got.picture != full.picture:
             faults.append(f"{harm}: ОТВЕТ ДРУГОЙ {got.refusal}")
         elif sorted(got.opened) != names:
@@ -13441,7 +13442,7 @@ KIT_PLACES = ("в рабочем дереве", "по ссылке", "во вл�
 KIT_JUDGED_FROM = ("главная папка", "рабочее дерево", "вложенный репозиторий", "хранилище наборов")
 # Набор во вложенном репозитории, а судят о папке, названной через `..` из него наружу: такой путь
 # подсказке при правке плана приходит как есть. Косые черты — обоих видов.
-KIT_LEFT_BY_DOTS = ("через `..`", "через `..` с прямой чертой")
+KIT_LEFT_BY_DOTS = {"через `..`": os.sep, "через `..` с прямой чертой": "/"}
 
 
 @dataclass
@@ -13571,7 +13572,7 @@ def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
         if kit in kits:
             for place in KIT_JUDGED_FROM:
                 play((kit, place), kit, {"go": str(places[place]), "ask": ["served"]})
-    for name, slash in zip(KIT_LEFT_BY_DOTS, (os.sep, "/")):
+    for name, slash in KIT_LEFT_BY_DOTS.items():
         step = {"go": str(nested), "about": f"{nested}{slash}..", "ask": ["served"]}
         play(("во вложенном репозитории", name), "во вложенном репозитории", step)
     # Корень и имена потока процесс запоминает при первом вопросе, поэтому до перехода их не спрашивают.
@@ -13604,7 +13605,9 @@ def git_scenes(tmp_path_factory: pytest.TempPathFactory) -> GitScenes:
     )
     assert done.returncode == 0, done.stderr
     played = {}
-    for name, scene, said in zip(names, scenes, json.loads(done.stdout.strip().splitlines()[-1])):
+    answers = json.loads(done.stdout.strip().splitlines()[-1])
+    assert len(answers) == len(scenes), done.stderr
+    for name, scene, said in zip_longest(names, scenes, answers):
         assert "failure" not in said, f"сцена {name} сорвалась в самом стенде: {said['failure']}"
         played[name] = GitScene(Path(scene["kit"]), scene["project"], said["steps"], said["starts"])
     assert len(played) == len(scenes), done.stderr
@@ -13617,7 +13620,7 @@ def scene_of(scenes: GitScenes, *name: str) -> GitScene:
     return scenes[name]
 
 
-@lru_cache(maxsize=None)
+@functools.cache
 def asked_apart(folder: str, *question: str) -> str:
     """Отдельный вопрос к git из этой папки; пусто — git на него не ответил."""
     done = subprocess.run(
