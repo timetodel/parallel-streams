@@ -8,7 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - **Reading the claim registry opens only the claims that changed.** The delivery hook reads the
-  whole registry on every prompt and the commit guard on every commit, and a handed-over claim stays
+  whole registry on every prompt and the commit guard on every commit, and a released claim stays
   there for good. With about a thousand claims this one step took most of the time the hooks are
   given, and on a loaded machine they were cut off by their limit — a guard that is cut off guards
   nothing.
@@ -32,8 +32,9 @@ This project follows [Semantic Versioning](https://semver.org/).
   and starting git is dear on Windows. In the ordinary case — a repository with a commit, the kit in
   the tab's own tree, git 2.31 or newer — the delivery hook starts git 2 times on a prompt instead
   of 7 and 2 instead of 9 at session start, and the commit guard 2 instead of 7. A profile with
-  `## Home` adds two starts to the last two, as before. Where one question cannot answer everything,
-  each part asks its own again and the answers are the same.
+  `## Home` adds two starts to the last two, as before; refreshing the list of files a stream has
+  touched, at most once in five minutes, adds three, as before. Where one question cannot answer
+  everything, each part asks its own again and the answers are the same.
 
 Nothing needs to be done after updating. Copies of an older version keep working on the same registry
 next to the new one; they ignore the cache and gain nothing from it. The folder `streams-cache` may be
