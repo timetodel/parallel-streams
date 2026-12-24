@@ -1335,7 +1335,9 @@ function Read-ClaimRecord {
                     State = 'broken'; Record = $null; Reason = 'в заявке не названо рабочее дерево'
                 }
             }
-            return [pscustomobject]@{ State = 'ok'; Record = $record; Reason = '' }
+            # Текст отдаём вместе с разобранным: кэш заявок запоминает его самого, а не пересказ (см.
+            # `Get-ClaimCacheLine`), и открывать ради этого файл второй раз — платить дважды.
+            return [pscustomobject]@{ State = 'ok'; Record = $record; Reason = ''; Text = $text }
         } catch {
             if (Test-MissingPathFailure -Failure $_) {
                 return [pscustomobject]@{ State = 'missing'; Record = $null; Reason = '' }
@@ -2015,11 +2017,14 @@ function Get-ClaimFiles {
     # пути. Есть — путь жив, реестра просто ещё нет. Нет ни одного — говорим вслух.
     #
     # Всё прочее (нет прав, закрыт заход) — беда сразу, без разбирательств.
+    #
+    # Отдаём не пути, а описания файлов: длину и времена каждого система кладёт в ту же опись, и по ним
+    # кэш заявок узнаёт неизменённую, не открывая её.
     $deadline = (Get-Date).AddMilliseconds((Get-ClaimReadTimeoutMs -Strict:$Strict))
     $reason = 'причина неизвестна'
     while ($true) {
         try {
-            return @([System.IO.Directory]::GetFiles($Dir, '*.json'))
+            return @([System.IO.DirectoryInfo]::new($Dir).GetFiles('*.json', [System.IO.SearchOption]::TopDirectoryOnly))
         } catch {
             if (Test-MissingPathFailure -Failure $_) {
                 if (Test-PathReachable -Path $Dir) { return @() }
@@ -2065,23 +2070,458 @@ function Get-ClaimTextFields {
     }
 }
 
-function Get-Claims {
-    param([string]$Dir, [switch]$Strict)
-    # Весь реестр, с посчитанным состоянием. Порядок — по волне и номеру потока, чтобы показ не
-    # прыгал от запуска к запуску.
+function New-ClaimEntry {
+    param([string]$File, $Record, $Fields, $GitNamed)
+    # Запись реестра. Собирается в ОДНОМ месте, откуда бы ни взялась заявка — из своего файла или из
+    # кэша: собирай их двое, и однажды записи разошлись бы полем, а решающие места этого не увидят.
     #
-    # ‼️ `-Strict` — для того, кто по этому списку ВЫБИРАЕТ НОМЕР потока, ищет владельца задачи или
-    # решает судьбу находки. Ему нельзя не увидеть соседа: пропущенная заявка даёт два потока с
-    # одним адресом, ответ «задачу никто не взял» и приём находки сданному потоку — всё молча и
-    # навсегда. Терпимые читатели (сторож доставки на каждом ходу, показ доски) молчат и работают
-    # тем, что прочиталось: там пропуск стоит одной невидимой строки, а не адреса.
+    # `-Fields` — то, что следует из одного текста заявки (`Get-ClaimTextFields`). Здесь к нему
+    # добавляется остальное: нынешние имена от git и состояние по часам. ‼️ Ни того, ни другого в кэше
+    # нет и быть не может: файл заявки при этом не меняется, и запомненный ответ выглядел бы верным вечно.
+    $current = $Fields.Current
+    $remembered = $Fields.Remembered
+    if ($GitNamed[$Fields.FolderKey]) {
+        $current = @(Get-ClaimCurrentNames -Claim $Record)
+        $remembered = @(Get-ClaimRememberedNames -Claim $Record -Current $current)
+    }
+    return [pscustomobject]@{
+        File            = $File
+        Record          = $Record
+        WaveKey         = $Fields.WaveKey
+        StreamKey       = $Fields.StreamKey
+        Current         = $current
+        Remembered      = $remembered
+        Keys            = @()
+        Silenced        = @()
+        State           = $(if ($Fields.Closed) { $Fields.State } else { Get-ClaimState -Claim $Record })
+        # ‼️ ЕДИНЫЙ признак «запись закрыта» — на нём стоят ВСЕ решающие места комплекта:
+        # соперники за номер, раздача имён, сверка адресата, судьба находки, сдача, закрытие
+        # находки, обе отметки живости и сторож доставки. Прежде каждое спрашивало по-своему,
+        # и часть читала поле `state` из СВОЕГО файла напрямую, минуя разобранный реестр.
+        # Перенос в файле проигравшей не отражён вовсе (её файл не трогают), поэтому она
+        # продолжала бы получать почту нового владельца адреса и гасить её у него — та же
+        # беда, что и при задвоенном адресе, только с другой стороны.
+        Closed          = $Fields.Closed
+        # Отдельно от закрытости: «адрес забрали» и «поток сдан» лечат по-разному, и
+        # говорят человеку разное. Заполняется вторым проходом ниже, как и `TakenBy`.
+        Superseded      = $false
+        # Запись, забравшая у этой адрес: заполняется вторым проходом ниже.
+        TakenBy         = $null
+        # Момент ТОГО САМОГО переезда, которым эта запись погашена. У забравшей записи
+        # переездов может быть несколько (свой нынешний и каждый прошлый), и её нынешние
+        # поля говорили бы о другом событии — а человеку называют именно это.
+        TakenAt         = $null
+        # Кто ведёт этот адрес СЕЙЧАС. Не то же самое, что забравшая запись: в цепочке
+        # переездов гасит средняя папка, а ведёт последняя.
+        AddressLedBy    = $null
+        # Последняя папка цепочки переездов этого адреса — куда он уехал в конце концов.
+        # Нужна там, где ведущей записи не осталось вовсе: посылать человека в среднюю
+        # папку цепочки нельзя, про этот адрес там уже нет ничего.
+        AddressChainEnd = $null
+        # Рабочая папка, приведённая для сравнения. С папкой каждой записи сверяются и разбор
+        # переездов, и поиск своей заявки, и порядок показа — приводим её один раз.
+        FolderKey       = $Fields.FolderKey
+    }
+}
+
+# ─── Кэш заявок ──────────────────────────────────────────────────────────────────────────────────
+#
+# Каждая заявка остаётся в реестре навсегда, а читают его целиком на каждом ходу вкладки и на каждом
+# коммите. На тысяче заявок открыть, разобрать и посчитать каждую стоит дороже предела времени сторожа,
+# а оборванный сторож не делает ничего — и молчит об этом. Меняются же между двумя чтениями единицы.
+# Поэтому рядом с реестром лежит производный файл: текст каждой заявки и то, что из него следует.
+#
+# ‼️ Кэш НИКОГДА не отвечает на вопрос, какие заявки есть. Это решает опись каталога, а запись кэша
+# годится, только пока длина, времена и свойства файла заявки ровно те же. Копии прежних версий
+# комплекта кладут заявки, ничего о кэше не зная, и верить здесь можно только самому файлу.
+#
+# ‼️ Беда кэша — это не медленный ответ, а неверный или пропавший. Сторожа работают в режиме «ошибка
+# останавливает» и кончаются на «любая неожиданность — выйти нулём»: исключение, вышедшее отсюда,
+# выключило бы заслон без единого слова. Поэтому всё, что с кэшем не так, значит одно: кэша нет, читаем
+# заявки, как читали без него. Отказ строгого читателя про САМУ заявку сюда не относится: он выходит
+# наружу теми же словами.
+#
+# Числа — маленькими функциями: проверки подменяют их и не ждут.
+
+function Get-ClaimCacheSaveSeconds {
+    # Как часто долгое чтение откладывает сделанное. Реже — и оборванное сторожем чтение теряло бы
+    # заметную часть своего предела; чаще — и запись файла сама стала бы заметной платой.
+    return 2
+}
+
+function Get-ClaimCacheRewriteCount {
+    # Столько перечитанных заявок — ещё не повод переписывать файл: открыть три десятка дешевле, чем
+    # писать всё заново на каждом ходу каждой вкладки. Реестр не больше этого живёт без кэша вовсе.
+    return 32
+}
+
+function Get-ClaimCacheSettleSeconds {
+    # Заявку, записанную только что, читаем, но не запоминаем. В тот же тик часов её могут переписать
+    # ещё раз с той же длиной (воспроизведено: восемь раз из пятисот), и прежний текст выглядел бы
+    # верным вечно. Запомненная же старше этого запаса, и любая её перезапись получает другое время.
+    return 10
+}
+
+function Get-ClaimCacheKeepDays {
+    # Сколько живёт кэш, которого не касались: у каждой версии комплекта файл свой, и прежние копятся.
+    return 30
+}
+
+function Get-ClaimCacheMark {
+    # Первые слова файла. По ним чистка узнаёт своё, поэтому с новым устройством файла меняется число
+    # за меткой, а не сама метка.
+    return 'parallel-streams claim cache'
+}
+
+function Get-BytesDigest {
+    param([byte[]]$Bytes, [int]$From = 0)
+    # Отпечаток байтов начиная с названного места. Средствами, которые есть в самой ранней семёрке:
+    # короткие вызовы для того же появились только в 7.1, а комплект обещает работать с 7.0.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [System.BitConverter]::ToString($sha.ComputeHash($Bytes, $From, $Bytes.Length - $From))
+    } finally {
+        $sha.Dispose()
+    }
+    return ($hash -replace '-', '').ToLowerInvariant()
+}
+
+function Get-ClaimCacheRecipe {
+    # По какому рецепту посчитано хранимое. Другой рецепт — другой файл: версии комплекта, русское и
+    # английское дерево, разные оболочки чужим кэшем не пользуются и его не затирают.
     #
-    # Существование каталога отдельно НЕ проверяем: проверка существования отвечает «нет» и там,
-    # где на самом деле «не видно», и это ровно та подмена, на которой стояли все дыры этого
-    # класса. Отвечает опись — она отличает «каталога нет» от «не смог посмотреть».
-    $claims = [System.Collections.Generic.List[object]]::new()
-    $gitNamed = $null
-    foreach ($file in (Get-ClaimFiles -Dir $Dir -Strict:$Strict)) {
+    # ‼️ Рецепт — отпечаток ВСЕГО текста библиотеки, а не списка «функций, от которых зависит хранимое»:
+    # такой список однажды забыли бы дополнить, и новая версия ответила бы посчитанным по-старому. Цена —
+    # одно полное чтение после любой правки, даже правки примечания.
+    #
+    # ‼️ Текст берём у ЗАГРУЖЕННОГО кода, а не с диска: обновление меняет файл под уже работающим
+    # сторожем, и тот положил бы записи прежнего вида под именем нового.
+    #
+    # Культура и часовой пояс — скрытые входы того же счёта: повторы имён отсеиваются по культуре
+    # запуска, а имя, похожее на время с поясом, разбор JSON переводит в местное.
+    $ast = ${function:Get-Claims}.Ast
+    while ($ast.Parent) { $ast = $ast.Parent }
+    $said = @(
+        Get-ClaimCacheMark
+        [string]$PSVersionTable.PSVersion
+        [cultureinfo]::CurrentCulture.Name
+        [System.TimeZoneInfo]::Local.Id
+        $ast.Extent.Text
+    ) -join "`n"
+    return (Get-BytesDigest -Bytes ([System.Text.Encoding]::UTF8.GetBytes($said))).Substring(0, 16)
+}
+
+function Get-ClaimCacheShape {
+    # Вид одной записи кэша ЦЕЛИКОМ: какие поля, в каком порядке, какого рода каждое — и ничего сверх.
+    #
+    # ‼️ Верный отпечаток о виде записи не говорит ничего, а оболочка на недостающем поле не срывается —
+    # отвечает пустотой: сданная заявка без признака закрытости читалась бы открытой. В опытной сборке
+    # файл прежнего вида с верным отпечатком уже приняли — и сторож коммита замолчал. Поэтому вид
+    # проверяется раньше, чем записи поверят, и у каждой записи.
+    #
+    # Одним образцом по тексту, а не обходом разобранных полей: на тысяче записей обход средствами
+    # оболочки съел бы то, ради чего кэш заведён. Текст самой заявки стоит последним, и конец его находим
+    # по скобкам — иначе лишнее поле за ним сошло бы за его продолжение.
+    $text = '"(?>[^"\\]+|\\.)*"'
+    $list = "\[(?:$text(?:, ?$text)*)?\]"
+    $claim = '\{(?>[^"{}\[\]]+|"(?>[^"\\]+|\\.)*"|(?<deep>[{\[])|(?<-deep>[}\]]))*(?(deep)(?!))\}'
+    $fields = @(
+        "`"Name`": ?$text"
+        "`"Stamp`": ?$text"
+        "`"WaveKey`": ?$text"
+        "`"StreamKey`": ?$text"
+        "`"FolderKey`": ?$text"
+        "`"Current`": ?$list"
+        "`"Remembered`": ?$list"
+        "`"State`": ?$text"
+        '"Closed": ?(?:true|false)'
+        "`"Record`": ?$claim"
+    )
+    return "\A\{$($fields -join ', ?')\}\z"
+}
+
+function Get-ClaimCacheLine {
+    param([string]$Name, [string]$Stamp, [string]$Text, $Fields)
+    # Строка кэша для одной заявки; пусто — запоминать её нельзя.
+    #
+    # Хранится ТЕКСТ заявки, а не разобранное и собранное обратно: собранное отличалось бы видом дат и
+    # чисел. Разбирает его потом тот же разбор, что и файл, и ответ выходит тем же до последнего типа.
+    #
+    # ‼️ Только строгий JSON с одним объектом наверху. Разбор оболочки прощает больше — примечания,
+    # лишние запятые, — а здесь текст ложится в одну строку, и примечание «до конца строки» съело бы всё
+    # за ним. В строгом же перевод строки бывает только МЕЖДУ словами и сворачивается в пробел без
+    # последствий.
+    $document = $null
+    try {
+        $document = [System.Text.Json.JsonDocument]::Parse($Text)
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return '' }
+    } catch {
+        return ''
+    } finally {
+        if ($document) { $document.Dispose() }
+    }
+    # Знаки за пределами ASCII — кодами: половина составного знака, оказавшаяся в имени одна, в файл иначе
+    # не ложится, и из кэша имя вернулось бы другим.
+    $counted = [ordered]@{
+        Name       = $Name
+        Stamp      = $Stamp
+        WaveKey    = $Fields.WaveKey
+        StreamKey  = $Fields.StreamKey
+        FolderKey  = $Fields.FolderKey
+        Current    = $Fields.Current
+        Remembered = $Fields.Remembered
+        State      = $Fields.State
+        Closed     = $Fields.Closed
+    } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii
+    return "$($counted -replace '\}\z', ''),`"Record`":$($Text -replace '[\r\n]\s*', ' ')}"
+}
+
+function Open-ClaimCacheFile {
+    param([string]$Path)
+    # Открываем, не мешая соседу заменить файл своим. Занят — пробуем ещё дважды: держат его на доли
+    # секунды, а ждать дольше незачем — без кэша читатель справится и сам.
+    for ($try = 1; $true; $try++) {
+        try {
+            return [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        } catch {
+            if ($try -ge 3) { throw }
+            Start-Sleep -Milliseconds 30
+        }
+    }
+}
+
+function Open-ClaimCache {
+    param([string]$Dir, [string]$Prefix, $Files, [datetime]$Moment, [long]$Began)
+    # Кэш к этому чтению: какие записи годны сейчас и что из прочитанного заново можно запомнить. Не
+    # срывается никогда.
+    #
+    # Годность судим СРАЗУ по всей описи, а не по ходу чтения: сделанное наполовину откладывают в тот же
+    # файл, и годные записи, до которых чтение ещё не дошло, пропали бы из него.
+    $cache = [pscustomobject]@{
+        # Файл кэша и начало его первой строки; пусто — кэша у этого чтения нет вовсе.
+        Path     = ''
+        Head     = ''
+        # Первая строка файла, какой её видело или оставило это чтение: по ней узнаём, не положил ли с
+        # тех пор свой файл сосед.
+        Seen     = ''
+        # Имя файла заявки → приметы, по которым её узнают в следующий раз. Только у тех, что можно
+        # запомнить.
+        Stamps   = [hashtable]::new([System.StringComparer]::Ordinal)
+        # Имя файла заявки → готовая запись реестра.
+        Ready    = @{}
+        # Записи файла и их строки, место в место: годные уходят в новый файл как есть.
+        Items    = @()
+        Lines    = @()
+        # Строки прочитанных заново и сколько из них ещё не сохранено.
+        Fresh    = @()
+        Unsaved  = 0
+        # Откуда отсчитывать срок до следующего сохранения.
+        Since    = $Began
+        # Папки, про которые знает git. Спрашиваем один раз на чтение и только тогда, когда в реестре
+        # есть хоть одна заявка.
+        GitNamed = $null
+    }
+    if ($Files.Count -eq 0) { return $cache }
+    try {
+        # Соседний с реестром каталог, как и у вкладок. ‼️ Не внутри реестра: прежние версии перечисляют
+        # там `*.json`, и любая оплошность с именем стала бы для них испорченной заявкой.
+        $parent = [System.IO.Path]::GetDirectoryName($Dir.TrimEnd('/', '\'))
+        if (-not $parent) { return $cache }
+        $settled = $Moment.AddSeconds(-(Get-ClaimCacheSettleSeconds)).Ticks
+        foreach ($file in $Files) {
+            $written = $file.LastWriteTimeUtc.Ticks
+            $created = $file.CreationTimeUtc.Ticks
+            # Ссылку не запоминаем: опись говорит о ней самой, и правки файла за ней по описи не видно.
+            if ($written -lt $settled -and $created -lt $settled -and
+                -not ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                $cache.Stamps[$file.Name] = "$($file.Length):${written}:${created}:$([int]$file.Attributes)"
+            }
+        }
+        $recipe = Get-ClaimCacheRecipe
+        $cache.Head = "$(Get-ClaimCacheMark) 1 $recipe"
+        $cache.Path = [System.IO.Path]::Combine($parent, 'streams-cache', "claims-$recipe.txt")
+    } catch {
+        return $cache
+    }
+    try {
+        if (-not [System.IO.File]::Exists($cache.Path)) { return $cache }
+        $stream = Open-ClaimCacheFile -Path $cache.Path
+        try {
+            $memory = [System.IO.MemoryStream]::new()
+            $stream.CopyTo($memory)
+            $bytes = $memory.ToArray()
+        } finally {
+            $stream.Dispose()
+        }
+        $whole = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $end = $whole.IndexOf([char]10)
+        if ($end -lt 0) { return $cache }
+        $cache.Seen = $whole.Substring(0, $end)
+        if ($cache.Seen -cnotmatch "\A$($cache.Head) ([0-9]{1,9}) ([0-9a-f]{64})\z") { return $cache }
+        $count = [int]$Matches[1]
+        $digest = $Matches[2]
+        # В первой строке одни знаки ASCII, поэтому кончается она в байтах там же, где и в тексте.
+        if ((Get-BytesDigest -Bytes $bytes -From ($end + 1)) -cne $digest) { return $cache }
+        $lines = $whole.Substring($end + 1) -split "\n"
+        if ($lines.Count -ne $count) { return $cache }
+        if (@($lines -cnotmatch (Get-ClaimCacheShape)).Count -gt 0) { return $cache }
+        $items = ("{`"All`":[$($lines -join ',')]}" | ConvertFrom-Json).All
+        $known = [hashtable]::new([System.StringComparer]::Ordinal)
+        foreach ($item in $items) { $known[$item.Name] = $item }
+        if ($known.Count -ne $count) { return $cache }
+        $ready = [hashtable]::new([System.StringComparer]::Ordinal)
+        foreach ($file in $Files) {
+            $name = $file.Name
+            $item = $known[$name]
+            if ($null -eq $item -or $item.Stamp -cne $cache.Stamps[$name]) { continue }
+            if ($null -eq $cache.GitNamed) { $cache.GitNamed = Get-GitNamedFolders }
+            $ready[$name] = New-ClaimEntry -File "$Prefix$name" -Record $item.Record -Fields $item `
+                -GitNamed $cache.GitNamed
+        }
+        $cache.Items = $items
+        $cache.Lines = $lines
+        $cache.Ready = $ready
+    } catch {
+        # Срыв посреди уже принятых записей — та же беда, что и непрочитанный файл: не верим ни одной.
+        $cache.Ready = @{}
+    }
+    return $cache
+}
+
+function Test-ClaimCacheYields {
+    param($Cache, [int]$Count)
+    # Уступить ли место файлу, который лежит сейчас. Спрашивает только сделанное наполовину: сосед мог
+    # тем временем дочитать до конца, и его файл полнее нашего.
+    #
+    # ‼️ Файл, который это чтение само и открывало, соседским не считаем, сколько бы записей он ни обещал:
+    # после разом сменившихся времён он велик и негоден весь, и уступай мы ему — отложить сделанное не
+    # удалось бы никогда.
+    if (-not [System.IO.File]::Exists($Cache.Path)) { return $false }
+    $reader = [System.IO.StreamReader]::new((Open-ClaimCacheFile -Path $Cache.Path))
+    try { $first = $reader.ReadLine() } finally { $reader.Dispose() }
+    if ($first -ceq $Cache.Seen) { return $false }
+    return ($first -cmatch "\A$($Cache.Head) ([0-9]{1,9}) [0-9a-f]{64}\z" -and [int]$Matches[1] -ge $Count)
+}
+
+function Save-ClaimCache {
+    param($Cache, [switch]$Midway)
+    # Кладёт в файл всё, что известно как годное: принятые записи и прочитанные заново. Не вышло —
+    # молчим: следующее чтение попробует ещё раз, а ответ этого от файла уже не зависит.
+    #
+    # Пишем рядом и переносим на место: читатель видит прежний файл или новый, но не половину. Замка нет
+    # намеренно — сторож ждал бы его внутри собственного предела времени. Каждый пишет годный файл
+    # целиком, последний остаётся, а потерянное соседом стоит нескольких лишних чтений.
+    $side = "$($Cache.Path).tmp-$PID"
+    try {
+        $lines = @(
+            for ($i = 0; $i -lt $Cache.Items.Count; $i++) {
+                if ($null -ne $Cache.Ready[$Cache.Items[$i].Name]) { $Cache.Lines[$i] }
+            }
+            $Cache.Fresh
+        )
+        if ($Midway -and (Test-ClaimCacheYields -Cache $Cache -Count $lines.Count)) { return }
+        $body = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+        $first = "$($Cache.Head) $($lines.Count) $(Get-BytesDigest -Bytes $body)"
+        $head = [System.Text.Encoding]::UTF8.GetBytes("$first`n")
+        $folder = [System.IO.Path]::GetDirectoryName($Cache.Path)
+        $null = [System.IO.Directory]::CreateDirectory($folder)
+        $stream = [System.IO.File]::Open($side, 'Create', 'Write', 'None')
+        try {
+            $stream.Write($head, 0, $head.Length)
+            $stream.Write($body, 0, $body.Length)
+        } finally {
+            $stream.Dispose()
+        }
+        for ($try = 1; $true; $try++) {
+            try {
+                [System.IO.File]::Move($side, $Cache.Path, $true)
+                break
+            } catch {
+                if ($try -ge 3) { throw }
+                Start-Sleep -Milliseconds 30
+            }
+        }
+        $Cache.Seen = $first
+        $Cache.Unsaved = 0
+        Remove-StaleClaimCaches -Dir $folder
+    } catch {
+        try { [System.IO.File]::Delete($side) } catch { $null = $_ }
+    } finally {
+        # И после неудачи тоже: пробовать на каждой следующей заявке стоило бы дороже самого чтения.
+        $Cache.Since = [System.Environment]::TickCount64
+    }
+}
+
+function Remove-StaleClaimCaches {
+    param([string]$Dir)
+    # Чистка кэшей, которыми никто не пользуется. Немая при любой неудаче.
+    #
+    # ‼️ Удаление необратимо, поэтому удаляется только ОПОЗНАННОЕ своё, как и у вкладок
+    # (`Remove-StaleTabRecords`): каталог оказался ссылкой или соединением папок — чистки нет вовсе;
+    # кэш — только если первая строка начинается нашей меткой; остаток записи, оборванной между
+    # «написал рядом» и «перенёс», метки может не нести и узнаётся по точному виду имени. Живёт такой
+    # файл мгновение, и сутки для него — заведомо брошен.
+    try {
+        $folder = [System.IO.DirectoryInfo]::new($Dir)
+        if (($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $folder.LinkTarget) {
+            return
+        }
+        $now = [datetime]::UtcNow
+        $stale = $now.AddDays(-(Get-ClaimCacheKeepDays))
+        $torn = $now.AddDays(-1)
+        foreach ($file in $folder.GetFiles('claims-*')) {
+            try {
+                if ($file.Name -cmatch '\Aclaims-[0-9a-f]{16}\.txt\.tmp-[0-9]+\z') {
+                    if ($file.LastWriteTimeUtc -lt $torn) { $file.Delete() }
+                    continue
+                }
+                if ($file.LastWriteTimeUtc -ge $stale) { continue }
+                if ($file.Name -cnotmatch '\Aclaims-[0-9a-f]{16}\.txt\z') { continue }
+                $reader = [System.IO.StreamReader]::new((Open-ClaimCacheFile -Path $file.FullName))
+                try { $first = $reader.ReadLine() } finally { $reader.Dispose() }
+                if ($first -cmatch "\A$(Get-ClaimCacheMark) ") { $file.Delete() }
+            } catch {
+                continue
+            }
+        }
+    } catch {
+        return
+    }
+}
+
+function Add-ClaimToCache {
+    param($Cache, [string]$Name, [string]$Text, $Fields)
+    # Запоминает прочитанную заново, а в долгом чтении — ещё и откладывает сделанное. Не срывается
+    # никогда: ответ этого чтения от кэша здесь уже не зависит.
+    #
+    # ‼️ Откладываем по ходу, а не только в конце. Полное чтение стоит дороже предела времени сторожа:
+    # оборванное не оставляло бы ничего, следующее обрывалось бы на том же месте — и так до первой
+    # спокойной минуты, то есть сторожа молчали бы ровно тогда, когда нужны.
+    try {
+        $line = Get-ClaimCacheLine -Name $Name -Stamp $Cache.Stamps[$Name] -Text $Text -Fields $Fields
+        if (-not $line) { return }
+        $Cache.Fresh += $line
+        $Cache.Unsaved++
+        if ($Cache.Unsaved -gt (Get-ClaimCacheRewriteCount) -and
+            [System.Environment]::TickCount64 - $Cache.Since -ge 1000 * (Get-ClaimCacheSaveSeconds)) {
+            Save-ClaimCache -Cache $Cache -Midway
+        }
+    } catch {
+        $null = $_
+    }
+}
+
+function Read-ClaimEntries {
+    param($Files, [string]$Prefix, $Cache, [switch]$Strict)
+    # Записи реестра в порядке описи: неизменённые — из кэша, остальные — из своих файлов.
+    foreach ($info in $Files) {
+        $name = $info.Name
+        $ready = $Cache.Ready[$name]
+        if ($null -ne $ready) {
+            $ready
+            continue
+        }
+        $file = "$Prefix$name"
         $read = Read-ClaimRecord -Path $file -Strict:$Strict
         # ‼️ Строгому читателю ЛЮБОЙ исход, кроме «прочитали», — отказ вслух. Для того, кто
         # выбирает номер или ищет владельца задачи, «файл занят» и «файл испорчен» — одно и то же:
@@ -2100,54 +2540,21 @@ function Get-Claims {
         }
         $record = $read.Record
         if (-not $record) { continue }
-        # Git спрашиваем один раз на чтение и только тогда, когда в реестре есть хоть одна заявка.
-        if ($null -eq $gitNamed) { $gitNamed = Get-GitNamedFolders }
-        $fields = Get-ClaimTextFields -Claim $record -GitNamed $gitNamed
-        $current = $fields.Current
-        $remembered = $fields.Remembered
-        if ($gitNamed[$fields.FolderKey]) {
-            $current = @(Get-ClaimCurrentNames -Claim $record)
-            $remembered = @(Get-ClaimRememberedNames -Claim $record -Current $current)
+        if ($null -eq $Cache.GitNamed) { $Cache.GitNamed = Get-GitNamedFolders }
+        $fields = Get-ClaimTextFields -Claim $record -GitNamed $Cache.GitNamed
+        New-ClaimEntry -File $file -Record $record -Fields $fields -GitNamed $Cache.GitNamed
+        if ($Cache.Path -and $null -ne $Cache.Stamps[$name]) {
+            Add-ClaimToCache -Cache $Cache -Name $name -Text $read.Text -Fields $fields
         }
-        $claims.Add([pscustomobject]@{
-                File         = $file
-                Record       = $record
-                WaveKey      = $fields.WaveKey
-                StreamKey    = $fields.StreamKey
-                Current      = $current
-                Remembered   = $remembered
-                Keys         = @()
-                Silenced     = @()
-                State        = $(if ($fields.Closed) { $fields.State } else { Get-ClaimState -Claim $record })
-                # ‼️ ЕДИНЫЙ признак «запись закрыта» — на нём стоят ВСЕ решающие места комплекта:
-                # соперники за номер, раздача имён, сверка адресата, судьба находки, сдача, закрытие
-                # находки, обе отметки живости и сторож доставки. Прежде каждое спрашивало по-своему,
-                # и часть читала поле `state` из СВОЕГО файла напрямую, минуя разобранный реестр.
-                # Перенос в файле проигравшей не отражён вовсе (её файл не трогают), поэтому она
-                # продолжала бы получать почту нового владельца адреса и гасить её у него — та же
-                # беда, что и при задвоенном адресе, только с другой стороны.
-                Closed       = $fields.Closed
-                # Отдельно от закрытости: «адрес забрали» и «поток сдан» лечат по-разному, и
-                # говорят человеку разное. Заполняется вторым проходом ниже, как и `TakenBy`.
-                Superseded   = $false
-                # Запись, забравшая у этой адрес: заполняется вторым проходом ниже.
-                TakenBy      = $null
-                # Момент ТОГО САМОГО переезда, которым эта запись погашена. У забравшей записи
-                # переездов может быть несколько (свой нынешний и каждый прошлый), и её нынешние
-                # поля говорили бы о другом событии — а человеку называют именно это.
-                TakenAt      = $null
-                # Кто ведёт этот адрес СЕЙЧАС. Не то же самое, что забравшая запись: в цепочке
-                # переездов гасит средняя папка, а ведёт последняя.
-                AddressLedBy = $null
-                # Последняя папка цепочки переездов этого адреса — куда он уехал в конце концов.
-                # Нужна там, где ведущей записи не осталось вовсе: посылать человека в среднюю
-                # папку цепочки нельзя, про этот адрес там уже нет ничего.
-                AddressChainEnd = $null
-                # Рабочая папка, приведённая для сравнения. С папкой каждой записи сверяются и разбор
-                # переездов, и поиск своей заявки, и порядок показа — приводим её один раз.
-                FolderKey    = $fields.FolderKey
-            })
     }
+    if ($Cache.Unsaved -gt (Get-ClaimCacheRewriteCount)) { Save-ClaimCache -Cache $Cache }
+}
+
+function Complete-ClaimList {
+    param($Entries)
+    # То, что решается только по ВСЕМУ реестру сразу: переносы, имена и порядок. В кэше этого нет: ответ
+    # зависит от соседних заявок, а не от своей.
+    #
     # ‼️ Имена раздаём ВТОРЫМ проходом, когда весь реестр уже собран: на кого отзовётся имя,
     # зависит от того, не носит ли и не помнит ли его кто-то ещё. Поодиночке этот вопрос не
     # решается, а неверный ответ на него отдаёт находку двум потокам сразу.
@@ -2166,7 +2573,7 @@ function Get-Claims {
     # каждой записи стоил дороже самой сортировки. Время объявления — то же, что у `Get-ClaimOrder`:
     # почти всегда оно уже разобрано в дату, и спрашивать её незачем. Путь дерева там — ключ папки, а он
     # в записи готов.
-    $rows = foreach ($entry in (Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries @($claims)))) {
+    $rows = foreach ($entry in (Resolve-ClaimNames -Entries (Set-ClaimSupersessions -Entries $Entries))) {
         $when = $entry.Record.claimed_at
         if ($when -isnot [datetime]) { $when = (Get-ClaimOrder -Claim $entry.Record).When }
         [pscustomobject]@{
@@ -2178,6 +2585,44 @@ function Get-Claims {
         }
     }
     return @(foreach ($row in ($rows | Sort-Object -Property Wave, Stream, When, Path)) { $row.Entry })
+}
+
+function Get-Claims {
+    param([string]$Dir, [switch]$Strict)
+    # Весь реестр, с посчитанным состоянием. Порядок — по волне и номеру потока, чтобы показ не
+    # прыгал от запуска к запуску.
+    #
+    # ‼️ `-Strict` — для того, кто по этому списку ВЫБИРАЕТ НОМЕР потока, ищет владельца задачи или
+    # решает судьбу находки. Ему нельзя не увидеть соседа: пропущенная заявка даёт два потока с
+    # одним адресом, ответ «задачу никто не взял» и приём находки сданному потоку — всё молча и
+    # навсегда. Терпимые читатели (сторож доставки на каждом ходу, показ доски) молчат и работают
+    # тем, что прочиталось: там пропуск стоит одной невидимой строки, а не адреса.
+    #
+    # Существование каталога отдельно НЕ проверяем: проверка существования отвечает «нет» и там,
+    # где на самом деле «не видно», и это ровно та подмена, на которой стояли все дыры этого
+    # класса. Отвечает опись — она отличает «каталога нет» от «не смог посмотреть».
+    $began = [System.Environment]::TickCount64
+    # ‼️ Миг берём ДО описи: заявка, переписанная во время неё, обязана числиться записанной только что.
+    $moment = [datetime]::UtcNow
+    $files = @(Get-ClaimFiles -Dir $Dir -Strict:$Strict)
+    # Путь заявки складываем строкой, ровно таким, каким его называет имя своей заявки (`Get-ClaimPath`).
+    $prefix = [System.IO.Path]::Combine($Dir, ' ').TrimEnd(' ')
+    $cache = Open-ClaimCache -Dir $Dir -Prefix $prefix -Files $files -Moment $moment -Began $began
+    $entries = @(Read-ClaimEntries -Files $files -Prefix $prefix -Cache $cache -Strict:$Strict)
+    if ($cache.Ready.Count -gt 0) {
+        # Последний заслон. Вид каждой записи кэша уже проверен, но сорвись общие проходы хоть на одной —
+        # исключение ушло бы в сторожа, и тот промолчал бы. Начинаем заново без кэша: дело было в самих
+        # заявках — тот же срыв выйдет наружу оттуда, как и выходил.
+        try {
+            return @(Complete-ClaimList -Entries $entries)
+        } catch {
+            $cache.Ready = @{}
+            $cache.Fresh = @()
+            $cache.Unsaved = 0
+        }
+        $entries = @(Read-ClaimEntries -Files $files -Prefix $prefix -Cache $cache -Strict:$Strict)
+    }
+    return @(Complete-ClaimList -Entries $entries)
 }
 
 function Find-Claims {
