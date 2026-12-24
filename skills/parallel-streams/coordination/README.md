@@ -86,6 +86,11 @@ The board and the claim registry sit in the repository's shared internal directo
 (`.git/wave-board/`). That's why every worktree can see them at once, they never land in any
 branch, and they need no merge.
 
+The folder `streams-cache` sits there too: a cache derived from the claims, so that reading the
+registry doesn't open every one of them again. It is safe to delete at any moment: the claims are
+then read from their own files. While the registry holds 32 claims or fewer, it is neither created
+nor read.
+
 ## Which tab runs a stream
 
 People name their tabs ("O1-3-1"), and the board answers by that name: the stream listing, the board
@@ -150,7 +155,15 @@ Known limits:
 - **The contents of `.git/wave-board/` are trusted** — any process of the same person can write
   there. So everything printed from the tab registry is cleaned at print time, the transcript path
   from the cache is checked against the transcripts directory, and cleanup deletes only files it
-  recognizes by their content.
+  recognizes by their content (an abandoned half-written side file — by its exact name and age).
+- **The claim cache (`streams-cache`) holds copies of the claims' texts.** A claim removed by hand
+  may stay in a cache file until that file is rewritten, and a file nobody rewrites any more (one
+  left by an earlier version of the kit, say) until cleanup removes it. No decision sees it: the
+  directory listing decides which claims exist. A claim that is already in the cache and hasn't
+  changed since is answered from it, even if its file cannot be opened at this moment. Cleanup here
+  deletes only a cache file that carries the mark in its first line and hasn't been rewritten for 30
+  days, and an abandoned side file older than a day, by its exact name; if `streams-cache` is a link,
+  nothing is deleted.
 - **A tab working in this repository from a tab of another project** gets a tab record only when it
   announces: the delivery hook runs in the project where the tab is open and writes THAT repository's
   registry. Message times and renames aren't tracked here for it.
@@ -221,7 +234,8 @@ session (by hand from a terminal, or from a client that does not name it) lends 
 subagent.
 
 The guard asks the registry STRICTLY: an unreadable registry, a dropped drive, a claim file busy for
-a moment all mean "couldn't find out", never "the stream didn't announce". In every one of those it
+a moment (its own claim, or another one the cache doesn't hold as it is now) all mean "couldn't find
+out", never "the stream didn't announce". In every one of those it
 stays silent and lets the commit through — a kit installed into someone else's project has no
 business turning its own trouble into a project that can't commit.
 
