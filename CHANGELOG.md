@@ -3,6 +3,42 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.22.0] — 2026-12-24
+
+### Changed
+
+- **Reading the claim registry opens only the claims that changed.** The delivery hook reads the
+  whole registry on every prompt and the commit guard on every commit, and a handed-over claim stays
+  there for good. With about a thousand claims this one step took most of the time the hooks are
+  given, and on a loaded machine they were cut off by their limit — a guard that is cut off guards
+  nothing.
+
+  The parsed claims are now kept in a cache next to the registry, the folder `streams-cache` in the
+  shared board folder, and the passes over all claims do less work. On a thousand claims the read
+  takes about a third of the processor time it took before. The first read after an update still
+  opens everything and builds the cache; if it is cut off, the next one goes on from where it
+  stopped. A registry of 32 claims or fewer is read as before and gets no cache.
+
+  The answers stay the same. The directory listing still decides which claims exist, so an added,
+  changed or removed claim is seen by the very next read. The cache is trusted whole or not at all:
+  a damaged file, a file of another version of the kit or an entry of another shape means a full
+  read. What depends on the clock, on git or on the other claims is computed on every read. No claim
+  is deleted or moved.
+
+  **One deliberate difference:** a claim that has not changed but cannot be opened at that moment is
+  answered from the cache. Before, it was skipped, and a strict reader refused.
+
+- **A hook asks git about its own folder once.** Every part of the kit used to ask its own question,
+  and starting git is dear on Windows. In the ordinary case — a repository with a commit, the kit in
+  the tab's own tree, git 2.31 or newer — the delivery hook starts git 2 times on a prompt instead
+  of 7 and 2 instead of 9 at session start, and the commit guard 2 instead of 7. A profile with
+  `## Home` adds two starts to the last two, as before. Where one question cannot answer everything,
+  each part asks its own again and the answers are the same.
+
+  Nothing needs to be done after updating. Copies of an older version keep working on the same
+  registry next to the new one; they ignore the cache and gain nothing from it. The folder
+  `streams-cache` may be deleted at any moment.
+
 ## [1.21.0] — 2026-11-23
 
 ### Changed
