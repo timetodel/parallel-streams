@@ -31,16 +31,19 @@ trees and used to skip itself in exactly the state that exposed the defect.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11413,6 +11416,1892 @@ def test_reading_the_registry_costs_the_same_per_claim_however_big_it_grows(
         f"{carried[0]} times for 20 claims, {carried[1]} for 80. The loader computes them for the "
         "record anyway and must hand them to the remembered names; let those ask again and every "
         "record pays for its carried names twice"
+    )
+
+
+# ─── The claim cache: reading doesn't open what hasn't changed ───────────────────────────────────
+#
+# A claim stays in the registry for good, and reading used to open every one of them on every turn of
+# a tab and on every commit: at a thousand claims the hooks are cut off at their time limit and
+# silently do nothing. So a derived cache lies beside the registry —
+# `streams-cache/claims-<recipe>.txt`. Which claims exist is still decided by the folder listing, and
+# a cache entry is good only while the claim's file is the same one.
+#
+# ‼️ A mistake of the cache is not a slow answer but a wrong one, or one silently lost: the hooks end
+# on "any surprise — exit with zero". So the checks compare a reading with the cache and one without
+# it field by field, types included, and how much work was done they count by the claims OPENED, not
+# by time.
+#
+# One function of the library is checked — `Get-Claims`. Starting the shell on a loaded machine is
+# the most expensive thing in the whole suite, so there is one for the whole section: it reads the
+# registry at a check's request. The library is loaded anew for every reading and in a clean scope,
+# so it has no memory of the previous one — like a new hook process. Separate processes are started
+# only where there is no doing without them: a reading gets killed, or several read at once.
+
+CLAIM_CACHE_MARK = "parallel-streams claim cache"
+
+# The cache's numbers live in the library as small functions, so a stand can replace them and not wait.
+CLAIM_CACHE_NUMBERS = {
+    # How often a long reading puts aside what it has done, seconds.
+    "Get-ClaimCacheSaveSeconds": 2,
+    # How many re-read claims are not yet a reason to rewrite the file.
+    "Get-ClaimCacheRewriteCount": 32,
+    # The margin: a claim written later than that is read but not remembered, seconds.
+    "Get-ClaimCacheSettleSeconds": 10,
+    # How long a cache nobody uses lives, days.
+    "Get-ClaimCacheKeepDays": 30,
+}
+
+CLAIM_READING_STAND = r"""#Requires -Version 7
+param($Ask)
+$ErrorActionPreference = 'Stop'
+. $Ask.lib
+# The library file is changed under already loaded code — that's how an update looks mid-hook.
+if ($Ask.swap) { [System.IO.File]::Copy($Ask.swap, $Ask.lib, $true) }
+
+$numbers = [ordered]@{}
+foreach ($name in @($Ask.number_names)) {
+    $numbers[$name] = if (Test-Path -LiteralPath "function:$name") { & $name } else { $null }
+}
+if ($null -ne $Ask.save_seconds) { function Get-ClaimCacheSaveSeconds { return $script:Ask.save_seconds } }
+if ($null -ne $Ask.rewrite_after) { function Get-ClaimCacheRewriteCount { return $script:Ask.rewrite_after } }
+if ($null -ne $Ask.settle_seconds) { function Get-ClaimCacheSettleSeconds { return $script:Ask.settle_seconds } }
+if ($null -ne $Ask.alive_hours) { function Get-AliveHours { return $script:Ask.alive_hours } }
+if ($null -ne $Ask.patience_ms) {
+    function Get-ClaimReadTimeoutMs { param([switch]$Strict) return $script:Ask.patience_ms }
+}
+# The check, not git, names the worktrees and the tab's place: what's under check is registry reading.
+function Get-Worktrees {
+    foreach ($tree in @($script:Ask.trees)) {
+        [pscustomobject]@{ path = $tree.path; branch = $tree.branch; live = $false }
+    }
+}
+function Get-TreeRoot { param([switch]$Strict) return $script:Ask.root }
+function Get-CurrentKeys { return @($script:Ask.own_names) }
+
+$script:CacheDir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Ask.dir), 'streams-cache')
+function Get-StandCacheHead {
+    # The cache file's first line; empty — no file. Share the file for everything: the stand has no
+    # right to get in the way of a replacement.
+    if (-not [System.IO.Directory]::Exists($script:CacheDir)) { return '' }
+    foreach ($file in [System.IO.Directory]::GetFiles($script:CacheDir, 'claims-*.txt')) {
+        $reader = [System.IO.StreamReader]::new([System.IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete'))
+        try { return $reader.ReadLine() } finally { $reader.Dispose() }
+    }
+    return ''
+}
+
+$script:Opened = [System.Collections.Generic.List[string]]::new()
+$script:OnDisk = [System.Collections.Generic.List[int]]::new()
+$script:RealRead = ${function:Read-ClaimRecord}
+function Read-ClaimRecord {
+    param([string]$Path, [switch]$Strict)
+    $script:Opened.Add([System.IO.Path]::GetFileNameWithoutExtension($Path))
+    if ($script:Opened.Count -eq $script:Ask.at) {
+        if ($script:Ask.deed -eq 'kill') {
+            # Kill, exactly: neither `finally` nor `catch` runs — that's how the host cuts a hook off.
+            [System.Diagnostics.Process]::GetCurrentProcess().Kill()
+            Start-Sleep -Seconds 600
+        } elseif ($script:Ask.deed -eq 'snapshot') {
+            # What would be left on disk had the reading broken off at this claim.
+            $null = [System.IO.Directory]::CreateDirectory($script:Ask.aside)
+            if ([System.IO.Directory]::Exists($script:CacheDir)) {
+                foreach ($file in [System.IO.Directory]::GetFiles($script:CacheDir)) {
+                    [System.IO.File]::Copy($file, [System.IO.Path]::Combine($script:Ask.aside, [System.IO.Path]::GetFileName($file)))
+                }
+            }
+        } elseif ($script:Ask.deed -eq 'neighbour') {
+            # At this very moment a neighbour finished its reading and put its own file.
+            $null = [System.IO.Directory]::CreateDirectory($script:CacheDir)
+            [System.IO.File]::Copy($script:Ask.aside, $script:Ask.cache, $true)
+        }
+    }
+    if ($script:Ask.watch) {
+        $head = Get-StandCacheHead
+        $script:OnDisk.Add($(if ($head) { [int]($head -split ' ')[5] } else { -1 }))
+    }
+    return (& $script:RealRead @PSBoundParameters @args)
+}
+$script:Carried = 0
+$script:RealCarried = ${function:Get-ClaimCurrentNames}
+function Get-ClaimCurrentNames {
+    param($Claim)
+    $script:Carried++
+    return (& $script:RealCarried -Claim $Claim)
+}
+$script:Recipes = 0
+$script:RealRecipe = ${function:Get-ClaimCacheRecipe}
+function Get-ClaimCacheRecipe {
+    $script:Recipes++
+    return (& $script:RealRecipe)
+}
+if ($Ask.stumble) {
+    # The very first request for a state fails: in a reading with the cache it falls on the cache
+    # writing.
+    $script:Stumbled = $false
+    $script:RealState = ${function:Get-ClaimState}
+    function Get-ClaimState {
+        param($Claim)
+        if (-not $script:Stumbled) { $script:Stumbled = $true; throw 'the stand fails mid-read' }
+        return (& $script:RealState -Claim $Claim)
+    }
+}
+
+function Format-StandValue {
+    param($Value)
+    # The value with its type: "5" as a string and 5 as a number, one item and a list of one are
+    # different things.
+    if ($null -eq $Value) { return 'empty' }
+    $kind = $Value.GetType().Name
+    if ($Value -is [string]) { return "$kind «$Value»" }
+    if ($Value -is [datetime]) { return "$kind $($Value.ToString('o')) $($Value.Kind)" }
+    if ($kind -eq 'PSCustomObject') {
+        $fields = foreach ($field in $Value.PSObject.Properties) {
+            "$($field.Name)=$(Format-StandValue -Value $field.Value)"
+        }
+        return "{$($fields -join '; ')}"
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = foreach ($item in $Value) { Format-StandValue -Value $item }
+        return "${kind}[$($items -join ', ')]"
+    }
+    return "$kind $([string]$Value)"
+}
+function Get-StandPicture {
+    param($Claims)
+    foreach ($entry in $Claims) {
+        $fields = [ordered]@{ claim = [System.IO.Path]::GetFileNameWithoutExtension($entry.File) }
+        foreach ($field in $entry.PSObject.Properties) {
+            $value = $field.Value
+            if ($field.Name -ne 'Record' -and $null -ne $value -and $value.GetType().Name -eq 'PSCustomObject') {
+                # A link to a record of this same list: the deciding places compare it with the
+                # record, and a double won't do.
+                $same = @($Claims | Where-Object { [object]::ReferenceEquals($_, $value) }).Count
+                $fields[$field.Name] = "$(if ($same -eq 1) { 'record' } else { 'DOUBLE' }) $([System.IO.Path]::GetFileNameWithoutExtension($value.File))"
+            } else {
+                $fields[$field.Name] = Format-StandValue -Value $value
+            }
+        }
+        $fields['display line'] = Format-ClaimLine -Claim $entry
+        $fields
+    }
+}
+
+$readings = foreach ($round in @($Ask.rounds)) {
+    if ($round.put) { [System.IO.File]::Copy($round.put, $Ask.cache, $true) }
+    if ($round.drop) {
+        try { [System.IO.File]::Delete($Ask.cache) } catch { $null = $_ }
+    }
+    $script:Opened.Clear()
+    $script:OnDisk.Clear()
+    $script:Carried = 0
+    $script:Recipes = 0
+    $claims = @()
+    $refusal = ''
+    try {
+        $claims = @(Get-Claims -Dir $Ask.dir -Strict:([bool]$Ask.strict))
+    } catch {
+        $refusal = $_.Exception.Message
+    }
+    [ordered]@{
+        opened  = @($script:Opened)
+        on_disk = @($script:OnDisk)
+        carried = $script:Carried
+        recipes = $script:Recipes
+        refusal = $refusal
+        picture = @(Get-StandPicture -Claims $claims)
+        head    = if ($round.put) { Get-StandCacheHead } else { '' }
+    }
+}
+return [ordered]@{ numbers = $numbers; readings = @($readings) }
+"""
+
+# Lives while the section's checks run: a line on input is a request, a line on output is the answer.
+# Both lines are made of ASCII characters only, so the console encoding doesn't affect them.
+CLAIM_READER_STAND = r"""#Requires -Version 7
+param([string]$Reading)
+$ErrorActionPreference = 'Stop'
+$held = [System.Collections.Generic.List[object]]::new()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $answer = @{}
+    try {
+        $ask = $line | ConvertFrom-Json
+        if ($ask.verb -eq 'read') {
+            $answer = & $Reading $ask
+        } elseif ($ask.verb -eq 'date') {
+            foreach ($path in @($ask.paths)) {
+                if ($null -ne $ask.created) {
+                    [System.IO.File]::SetCreationTimeUtc($path, [datetime]::UnixEpoch.AddSeconds($ask.created))
+                }
+                [System.IO.File]::SetLastWriteTimeUtc($path, [datetime]::UnixEpoch.AddSeconds($ask.written))
+            }
+        } elseif ($ask.verb -eq 'stamp') {
+            $info = [System.IO.FileInfo]::new($ask.path)
+            $answer = @{
+                length  = $info.Length
+                written = ($info.LastWriteTimeUtc - [datetime]::UnixEpoch).TotalSeconds
+                created = ($info.CreationTimeUtc - [datetime]::UnixEpoch).TotalSeconds
+            }
+        } elseif ($ask.verb -eq 'hold') {
+            foreach ($path in @($ask.paths)) {
+                $held.Add([System.IO.File]::Open($path, 'Open', 'Read', 'None'))
+            }
+        } elseif ($ask.verb -eq 'free') {
+            foreach ($stream in $held) { $stream.Dispose() }
+            $held.Clear()
+        }
+    } catch {
+        $answer = @{ failure = "$($_.Exception.Message) $($_.ScriptStackTrace)" }
+    }
+    [Console]::Out.WriteLine((ConvertTo-Json -InputObject $answer -Compress -Depth 8 -EscapeHandling EscapeNonAscii))
+    [Console]::Out.Flush()
+}
+"""
+
+
+@dataclass
+class Reading:
+    """What came out of one reading of the registry."""
+
+    opened: list[str]  # which claims were opened, in order: file names without the extension
+    on_disk: list[int]  # how many entries the cache file promised at each opening; -1 — no file
+    carried: int  # how many times a claim's carried names were computed
+    recipes: int  # how many times the cache recipe was computed
+    refusal: str  # what the strict reader refused with; empty — it didn't refuse
+    picture: list[dict[str, str]]  # the list of claims: field → value with its type
+    head: str  # the cache file's first line after the reading, if a file was planted before it
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(entry["claim"] for entry in self.picture)
+
+    def of(self, claim: str) -> dict[str, str]:
+        """The list's record by the name of its claim's file."""
+        found = [entry for entry in self.picture if entry["claim"] == claim]
+        assert len(found) == 1, f"the claim '{claim}' is in the list this many times: {len(found)}"
+        return found[0]
+
+
+class ClaimReader:
+    """One shell for many readings of the registry. Killed mid-reading, it comes up again by itself."""
+
+    # How long we wait for an answer before deeming the shell hung. With a wide margin: on a machine
+    # busy to the limit, merely bringing the shell up takes minutes.
+    PATIENCE = 1800
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.process: subprocess.Popen[str] | None = None
+
+    def start(self) -> None:
+        assert pwsh
+        self.home.mkdir(parents=True, exist_ok=True)
+        reading = self.home / "claim-reading-stand.ps1"
+        reading.write_text(CLAIM_READING_STAND, encoding="utf-8")
+        stand = self.home / "claim-reader-stand.ps1"
+        stand.write_text(CLAIM_READER_STAND, encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env["CLAUDE_CONFIG_DIR"] = str(self.home / "claude-config")
+        with (self.home / "stderr.txt").open("ab") as errors:
+            self.process = subprocess.Popen(
+                [pwsh, "-NoProfile", "-File", str(stand), "-Reading", str(reading)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+                encoding="utf-8",
+                cwd=str(self.home),
+                env=env,
+            )
+
+    def close(self) -> None:
+        if self.process is None:
+            return
+        process, self.process = self.process, None
+        try:
+            process.communicate(timeout=60)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            process.kill()
+            process.wait()
+
+    def send(self, verb: str, **ask: object) -> None:
+        if self.process is None:
+            self.start()
+        assert self.process is not None and self.process.stdin is not None
+        self.process.stdin.write(json.dumps({"verb": verb, **ask}) + "\n")
+        self.process.stdin.flush()
+
+    def answer(self) -> dict[str, Any] | None:
+        """The answer to a request; None — the shell was gone before it answered."""
+        assert self.process is not None and self.process.stdout is not None
+        watchdog = threading.Timer(self.PATIENCE, self.process.kill)
+        watchdog.start()
+        try:
+            line = self.process.stdout.readline()
+        finally:
+            watchdog.cancel()
+        if not line:
+            self.close()
+            return None
+        said = json.loads(line)
+        assert "failure" not in said, f"the stand itself broke down: {said['failure']}"
+        return said
+
+    def ask(self, verb: str, **ask: object) -> dict[str, Any]:
+        self.send(verb, **ask)
+        said = self.answer()
+        assert said is not None, "the stand's shell didn't answer: " + (
+            self.home / "stderr.txt"
+        ).read_text(encoding="utf-8", errors="replace")
+        return said
+
+    def reading(self, registry: Path, **stand: object) -> dict[str, object]:
+        """A request to read the registry: where it is, what's around it and what to replace."""
+        return {
+            "lib": str(COORDINATION_DIR / "lib" / "wave-board-lib.ps1"),
+            "dir": str(registry),
+            "number_names": list(CLAIM_CACHE_NUMBERS),
+            "trees": [],
+            "root": stand_tree("elsewhere"),
+            "own_names": ["elsewhere"],
+            "rounds": [{}],
+            **stand,
+        }
+
+    def read_rounds(self, registry: Path, **stand: object) -> list[Reading]:
+        said = self.ask("read", **self.reading(registry, **stand))
+        return [Reading(**one) for one in said["readings"]]
+
+    def read(self, registry: Path, **stand: object) -> Reading:
+        return self.read_rounds(registry, **stand)[0]
+
+    def date(self, paths: list[Path], written: float, created: float | None = None) -> None:
+        """Sets the write time and, if named, the creation time too, where the system can."""
+        self.ask("date", paths=[str(path) for path in paths], written=written, created=created)
+
+    def settle(self, registry: Path, *names: str, days: float = 3) -> None:
+        """Makes claims long written: the cache remembers only such ones. No names — all at once."""
+        paths = [registry / f"{name}.json" for name in names] or sorted(registry.glob("*.json"))
+        when = float(int(time.time() - days * 24 * 3600))
+        self.date(paths, written=when, created=when)
+
+
+@pytest.fixture(scope="module")
+def claim_reader(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ClaimReader]:
+    reader = ClaimReader(tmp_path_factory.mktemp("claim-reader"))
+    yield reader
+    reader.close()
+
+
+def stand_tree(name: str) -> str:
+    return f"C:/stand/trees/{name}"
+
+
+def lay_claim(registry: Path, name: str, text: str) -> Path:
+    """Puts a claim the way any version of the kit writes it: a side file and a move into place.
+
+    Such a write knows nothing about the cache — exactly like a copy of the kit released before it.
+    """
+    registry.mkdir(parents=True, exist_ok=True)
+    path = registry / f"{name}.json"
+    side = registry / f"{name}.tmp-1"
+    side.write_bytes(text.encode("utf-8"))
+    os.replace(side, path)
+    return path
+
+
+def plain_claim(number: int, **extra: object) -> str:
+    """An unremarkable claim at its own address; every third one is released."""
+    fields = open_claim(
+        stand_tree(f"c{number:02}"),
+        stream=str(number),
+        branch=f"feat/c{number:02}",
+        former_branches=[f"feat/c{number:02}-old"],
+        claimed_at="2026-01-10T10:00:00",
+        seen_at="2026-01-10T12:00:00",
+    )
+    if number % 3 == 0:
+        fields["state"] = "released"
+    return json.dumps({**fields, **extra}, ensure_ascii=False, indent=2)
+
+
+def lay_plain_claims(reader: ClaimReader, registry: Path, count: int, first: int = 1) -> list[str]:
+    """Long written unremarkable claims `c01`, `c02`, …; returns their names."""
+    names = [f"c{number:02}" for number in range(first, first + count)]
+    for number, name in enumerate(names, start=first):
+        lay_claim(registry, name, plain_claim(number))
+    reader.settle(registry, *names)
+    return names
+
+
+def cache_dir(registry: Path) -> Path:
+    return registry.parent / "streams-cache"
+
+
+@dataclass
+class ClaimCache:
+    """The cache file, taken apart by the agreed shape."""
+
+    path: Path
+    recipe: str
+    lines: list[str]
+
+    @property
+    def entries(self) -> list[tuple[str, dict[str, Any]]]:
+        """Whose claim → its entry. The claim's file name is told by the value's look, not the field."""
+        found = []
+        for line in self.lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                raise AssertionError(f"a cache line is not strict JSON: {line}") from None
+            files = [text for text in entry.values() if str(text).endswith(".json")]
+            assert len(files) == 1, f"the claim's file name can't be told in a cache entry: {line}"
+            found.append((files[0][: -len(".json")], entry))
+        return found
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(name for name, _ in self.entries)
+
+    def text(self, lines: list[str], entries: int | None = None) -> bytes:
+        """A file of these lines with a RIGHT first one: mark, recipe and digest don't give it away."""
+        body = "\n".join(lines).encode("utf-8")
+        count = len(lines) if entries is None else entries
+        head = f"{CLAIM_CACHE_MARK} 1 {self.recipe} {count} {hashlib.sha256(body).hexdigest()}\n"
+        return head.encode("utf-8") + body
+
+
+def claim_cache(registry: Path) -> ClaimCache:
+    """The only cache file beside the registry — and a check that its shape is the agreed one.
+
+    The first line: mark, recipe, number of entries, digest of the rest. Then an entry per line.
+    """
+    folder = cache_dir(registry)
+    files = sorted(folder.iterdir()) if folder.exists() else []
+    assert files, (
+        "no claim cache: reading the registry left no streams-cache/claims-*.txt beside it"
+    )
+    assert len(files) == 1, f"the cache folder holds extras: {[file.name for file in files]}"
+    head, _, body = files[0].read_bytes().partition(b"\n")
+    found = re.fullmatch(
+        re.escape(CLAIM_CACHE_MARK) + r" 1 ([0-9a-f]{16}) ([0-9]+) ([0-9a-f]{64})",
+        head.decode("utf-8", errors="replace"),
+    )
+    assert found, f"the cache's first line has the wrong shape: {head!r}"
+    assert files[0].name == f"claims-{found[1]}.txt", (
+        f"{files[0].name}, but the recipe is {found[1]}"
+    )
+    assert hashlib.sha256(body).hexdigest() == found[3], (
+        "the digest in the first line is not of this text"
+    )
+    lines = body.decode("utf-8").split("\n")
+    assert len(lines) == int(found[2]), f"entries promised: {found[2]}, lines there: {len(lines)}"
+    return ClaimCache(path=files[0], recipe=found[1], lines=lines)
+
+
+def read_without_cache(reader: ClaimReader, registry: Path, **stand: object) -> Reading:
+    """The full reading to compare with: the cache is put aside and no new one is to be started."""
+    folder = cache_dir(registry)
+    aside = folder.with_name("streams-cache-aside")
+    if folder.exists():
+        folder.rename(aside)
+    got = reader.read(registry, **{**stand, "rewrite_after": 10**6})
+    assert not folder.exists(), "a cache was started though less was re-read than a write is worth"
+    if aside.exists():
+        aside.rename(folder)
+    return got
+
+
+def assert_same_reading(got: Reading, full: Reading, scene: str) -> None:
+    """A reading with the cache gave exactly what a full one does: fields, types, order, refusal."""
+    assert got.refusal == full.refusal, f"{scene}: a different refusal — {got.refusal!r}"
+    order = [entry["claim"] for entry in got.picture]
+    assert order == [entry["claim"] for entry in full.picture], f"{scene}: a different claim list"
+    differences = [
+        f"{theirs['claim']}, {name}: {mine.get(name)} instead of {theirs.get(name)}"
+        for mine, theirs in zip(got.picture, full.picture)
+        for name in {**theirs, **mine}
+        if mine.get(name) != theirs.get(name)
+    ]
+    assert not differences, f"{scene}: the reading parted with the full one\n" + "\n".join(
+        differences
+    )
+
+
+def every_kind_of_claim() -> dict[str, str]:
+    """A claim of every kind a registry ever holds: file name → text."""
+
+    def at(hour: int) -> str:
+        return f"2026-01-10T{hour}:00:00"
+
+    def move(tree: str, hour: int) -> dict[str, object]:
+        return {TAKEN_FROM_FIELD: tree, TAKEN_AT_FIELD: at(hour)}
+
+    old: dict[str, object] = {"claimed_at": at(10), "seen_at": at(12)}
+    fields: dict[str, dict[str, object]] = {
+        "live": open_claim(
+            stand_tree("live"),
+            stream="1",
+            branch="feat/live",
+            former_branches=["feat/live-now", "feat/live-old"],
+            claimed_at=at(10),
+            seen_at=hours_ago(1),
+        ),
+        "own": open_claim(
+            stand_tree("own"),
+            stream="2",
+            branch="feat/own",
+            former_branches=["feat/shared-old"],
+            claimed_at=at(10),
+            seen_at=hours_ago(2),
+        ),
+        # The stream's name looks like a time: JSON parsing turns such a string into a date.
+        "silent": open_claim(
+            stand_tree("silent"),
+            stream="3",
+            branch="feat/silent",
+            former_branches=["feat/shared-old", "feat/silent-old"],
+            name="2026-08-24T10:00:00",
+            tasks="1-3",
+            **old,
+        ),
+        "released": open_claim(
+            stand_tree("done"),
+            wave="wave8",
+            stream="1",
+            state="released",
+            branch="feat/done",
+            former_branches=["2026-09-04T01:02:03", "feat/done-old"],
+            released_at="2026-01-11T10:00:00Z",
+            **old,
+        ),
+        # The address was taken; the taker named the former folder with other slashes and letter case.
+        "former": open_claim(stand_tree("a"), wave="wave7", stream="1", branch="feat/a", **old),
+        "taker": open_claim(
+            stand_tree("b"),
+            wave="wave7",
+            stream="1",
+            branch="feat/b",
+            **{**old, "claimed_at": at(11), **move("c:\\Stand\\Trees\\A\\", 11)},
+        ),
+        # A chain of takeovers.
+        "chain-1": open_claim(stand_tree("c1"), wave="wave7", stream="2", branch="feat/c1", **old),
+        "chain-2": open_claim(
+            stand_tree("c2"),
+            wave="wave7",
+            stream="2",
+            branch="feat/c2",
+            **{**old, "claimed_at": at(11), **move(stand_tree("c1"), 11)},
+        ),
+        "chain-3": open_claim(
+            stand_tree("c3"),
+            wave="wave7",
+            stream="2",
+            branch="feat/c3",
+            **{**old, "claimed_at": at(12), **move(stand_tree("c2"), 12)},
+        ),
+        # A past takeover: `e` took the address from `d` and moved to another stream, and `f` took
+        # the address.
+        "abandoned": open_claim(stand_tree("d"), wave="wave7", stream="3", branch="feat/d", **old),
+        "moved-on": open_claim(
+            stand_tree("e"),
+            wave="wave7",
+            stream="4",
+            branch="feat/e",
+            **{**old, "claimed_at": at(12)},
+            **{
+                PAST_TAKEOVERS_FIELD: [
+                    {"wave": "wave7", "stream": "3", **move(stand_tree("d"), 11)},
+                ]
+            },
+        ),
+        "latest": open_claim(
+            stand_tree("f"),
+            wave="wave7",
+            stream="3",
+            branch="feat/f",
+            **{**old, "claimed_at": at(13), **move(stand_tree("e"), 13)},
+        ),
+        # Wave and stream names people actually write.
+        "sprint": open_claim(stand_tree("s1"), wave="Sprint Alpha!", stream="S3", **old),
+        "date": {**open_claim(stand_tree("s2"), wave="2026-08-24", **old), "stream": 5},
+        "plan": open_claim(stand_tree("s3"), wave="plans/2026-01-01-wave12-x.md", stream="3B"),
+        # Fields of every sort and the characters a careless one-line write breaks on.
+        "motley": open_claim(
+            stand_tree("s4"),
+            stream="9",
+            state="released",
+            name='a quote " and a backslash \\ and a line\n\t end, }\n{ and a \u2028 break',
+            files=["a.py"],
+            nothing=None,
+            no_items=[],
+            yes=True,
+            share=0.5,
+            big=12345678901,
+            inside={"when": "2026-01-10T10:00:00+05:00", "deeper": [{"n": 1}, []]},
+            **old,
+        ),
+    }
+    texts = {name: json.dumps(body, ensure_ascii=False) for name, body in fields.items()}
+    # The kit writes a claim with indents and its system's line breaks, and people edit it by hand too.
+    for name in ("live", "moved-on"):
+        texts[name] = json.dumps(fields[name], ensure_ascii=False, indent=2)
+    texts["motley"] = json.dumps(fields["motley"], ensure_ascii=False, indent=2).replace(
+        "\n", "\r\n"
+    )
+    texts["date"] = "\ufeff" + texts["date"]
+    return texts
+
+
+def in_short(entry: dict[str, str]) -> str:
+    """A record's deciding fields in one line, without types: that's how the eye checks them too."""
+
+    def said(field: str) -> str:
+        texts = re.findall("«([^»]*)»", entry[field])
+        return ", ".join(texts) if texts else entry[field].partition(" ")[2]
+
+    parts = [f"{said('WaveKey')}/{said('StreamKey')}", said("State")]
+    if said("Closed") == "True":
+        parts.append("closed")
+    for title, field in (
+        ("carries", "Current"),
+        ("remembers", "Remembered"),
+        ("answers to", "Keys"),
+        ("silenced", "Silenced"),
+        ("taken by", "TakenBy"),
+        ("address led by", "AddressLedBy"),
+        ("chain end", "AddressChainEnd"),
+    ):
+        if said(field):
+            parts.append(f"{title}: {said(field)}")
+    return "; ".join(parts)
+
+
+# What every claim of the scene must become with a live tree `live` around and the tab in `own`.
+KINDS_OF_CLAIM_AS_READ = {
+    "live": "wave9/1; live; carries: live, live-now; remembers: live-old; "
+    "answers to: live, live-now, live-old",
+    "own": "wave9/2; live; carries: own, own-now; remembers: shared-old; answers to: own, own-now; "
+    "silenced: shared-old",
+    "silent": "wave9/3; silent; carries: silent; remembers: shared-old, silent-old; "
+    "answers to: silent, silent-old; silenced: shared-old",
+    "released": "wave8/1; released; closed; carries: done; remembers: 2026 01:02:03, done-old; "
+    "silenced: done, 2026 01:02:03, done-old",
+    "former": "wave7/1; superseded; closed; carries: a; silenced: a; taken by: taker; "
+    "address led by: taker; chain end: taker",
+    "taker": "wave7/1; silent; carries: b; answers to: b",
+    "chain-1": "wave7/2; superseded; closed; carries: c1; silenced: c1; taken by: chain-2; "
+    "address led by: chain-3; chain end: chain-3",
+    "chain-2": "wave7/2; superseded; closed; carries: c2; silenced: c2; taken by: chain-3; "
+    "address led by: chain-3; chain end: chain-3",
+    "chain-3": "wave7/2; silent; carries: c3; answers to: c3",
+    "abandoned": "wave7/3; superseded; closed; carries: d; silenced: d; taken by: moved-on; "
+    "address led by: latest; chain end: latest",
+    "moved-on": "wave7/4; silent; carries: e; answers to: e",
+    "latest": "wave7/3; silent; carries: f; answers to: f",
+    "sprint": "sprint-alpha/3; silent; carries: s1; answers to: s1",
+    "date": "2026-08-24/5; silent; carries: s2; answers to: s2",
+    "plan": "wave12/3b; silent; carries: s3; answers to: s3",
+    "motley": "wave9/9; released; closed; carries: s4; silenced: s4",
+}
+
+
+@needs_pwsh
+def test_the_cached_reading_of_the_registry_equals_the_full_one(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A reading with the cache can't be told from a full one: every field with its type, the order
+    of records and the display line.
+
+    The registry holds a claim of every kind. It is read without the cache, with an empty one (that
+    reading is what starts it) and with a ready one; tolerantly and strictly. Everything rests on this
+    equality: the kit's deciding places are untouched and get the same list as before. Comparing
+    readings only with each other is not enough — an equally wrong answer would pass — so the deciding
+    fields are also written out by name.
+    """
+    registry = tmp_path / "streams"
+    texts = every_kind_of_claim()
+    for name, text in texts.items():
+        lay_claim(registry, name, text)
+    claim_reader.settle(registry)
+    world = {
+        "trees": [
+            {"path": stand_tree("live"), "branch": "feat/live-now"},
+            {"path": stand_tree("own"), "branch": "feat/own"},
+        ],
+        "root": stand_tree("own"),
+        "own_names": ["own-now", "own"],
+    }
+
+    full = read_without_cache(claim_reader, registry, **world)
+    assert sorted(full.opened) == sorted(texts), "the full reading didn't open every claim"
+    assert full.names == sorted(texts), "the full reading lost a claim"
+    assert {entry["claim"]: in_short(entry) for entry in full.picture} == KINDS_OF_CLAIM_AS_READ
+
+    cold = claim_reader.read(registry, rewrite_after=0, **world)
+    assert_same_reading(cold, full, "no cache yet")
+    assert claim_cache(registry).names == sorted(texts), "not every claim was remembered"
+    for strict in (False, True):
+        warm = claim_reader.read(registry, rewrite_after=0, strict=strict, **world)
+        assert_same_reading(warm, full, f"the cache is ready, strict reading: {strict}")
+        assert warm.opened == [], f"claims unchanged, yet they were opened: {warm.opened}"
+
+
+@needs_pwsh
+def test_a_changed_an_added_and_a_deleted_claim_are_seen_through_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """An edit, a new claim and a deletion are seen by the very next reading, though the cache is
+    ready and knows nothing of them.
+
+    They are written by a side file and a move — that's how any released version of the kit writes,
+    and it doesn't touch the cache at that. Copies of earlier versions work beside the new one for
+    months, and nothing can make them report a write: the reading itself must see it, by the folder
+    listing.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 5)
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+
+    lay_claim(registry, "c01", plain_claim(1, state="released", name="released"))
+    lay_claim(registry, "c06", plain_claim(6))
+    (registry / "c02.json").unlink()
+    full = read_without_cache(claim_reader, registry)
+    assert full.names == ["c01", "c03", "c04", "c05", "c06"]
+    assert full.of("c01")["Closed"] == "Boolean True", full.of("c01")
+
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "after an edit, an addition and a deletion")
+    assert sorted(warm.opened) == ["c01", "c06"], (
+        f"only the edited and the new one were to be opened, yet these were: {warm.opened}"
+    )
+
+    # Once settled, they are remembered too. The edited claim's former entry and the deleted one's
+    # entry go away: left in place, the first would argue with the new one, the second live for ever.
+    claim_reader.settle(registry, "c01", "c06")
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == full.names, (
+        "entries of the former kind stayed in the cache"
+    )
+    again = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(again, full, "the edited and the new one are remembered")
+    assert again.opened == []
+
+
+@needs_pwsh
+def test_a_claim_rewritten_with_the_same_length_and_time_is_seen(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A new text of the same length and with the same write time is still a new text.
+
+    Rewrites within one clock tick do happen, and a write time may even go back: a claim was taken
+    out of a copy. So the length, the write time and the creation time are compared, and compared for
+    EQUALITY, not for "isn't it newer".
+    """
+    registry = tmp_path / "streams"
+    lay_plain_claims(claim_reader, registry, 3)
+    written = float(int(time.time() - 5 * 24 * 3600))
+    path = lay_claim(registry, "c01", plain_claim(1, name="name A"))
+    claim_reader.date([path], written=written, created=written)
+    claim_reader.read(registry, rewrite_after=0)
+    kept = claim_reader.ask("stamp", path=str(path))
+    assert claim_cache(registry).names == ["c01", "c02", "c03"]
+
+    def rewritten(name: str, written: float, created: float) -> dict[str, Any]:
+        """Rewrites the claim, sets its times and checks the reading saw the new name."""
+        lay_claim(registry, "c01", plain_claim(1, name=name))
+        claim_reader.date([path], written=written, created=created)
+        stamp = claim_reader.ask("stamp", path=str(path))
+        if stamp != kept:
+            # The cache isn't rewritten: every next edit is checked against the same remembered entry.
+            # So the threshold isn't zero — yet below the claim count: at or under it, no cache is read.
+            got = claim_reader.read(registry, rewrite_after=1)
+            assert got.of("c01")["Record"].count(f"name=String «{name}»") == 1, (
+                f"the edit went unnoticed: was {kept}, became {stamp}, read {got.of('c01')}"
+            )
+            assert got.opened == ["c01"]
+        return stamp
+
+    longer = rewritten("name Bb", written, written)
+    assert longer["written"] == kept["written"] and longer["length"] != kept["length"]
+    older = rewritten("name C", written - 1, written)
+    assert older["length"] == kept["length"] and older["written"] < kept["written"]
+    twin = rewritten("name D", written, written + 24 * 3600)
+    assert (twin["length"], twin["written"]) == (kept["length"], kept["written"])
+    if twin == kept:
+        pytest.skip(
+            "the creation time is not its own here (on Linux .NET gives the write time instead): a "
+            "file of the same length and write time can't be told from the former one by anything"
+        )
+
+
+@needs_pwsh
+def test_a_claim_written_a_moment_ago_is_read_but_not_kept(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A claim written a moment ago is read but not remembered — neither by its write time nor by its
+    creation time.
+
+    It may be rewritten once more within the same clock tick with the same length, and then the
+    remembered former text would look right for ever. The margin is checked by replacing it: ten days
+    instead of ten seconds — and five days ago becomes "just now". There is nothing to wait for, and a
+    slow machine doesn't affect the outcome.
+    """
+    registry = tmp_path / "streams"
+    lay_plain_claims(claim_reader, registry, 4)
+    now, day = float(int(time.time())), 24 * 3600
+    old, ahead = now - 20 * day, now + 5 * day
+    times = {
+        "c01": (old, old),
+        "c02": (ahead, old),
+        "c03": (old, ahead),
+        "c04": (now - 5 * day, old),
+    }
+    for name, (written, created) in times.items():
+        claim_reader.date([registry / f"{name}.json"], written=written, created=created)
+    # Where a creation time can't be set, "created just now" is simply a long written claim.
+    stamps = {
+        name: claim_reader.ask("stamp", path=str(registry / f"{name}.json")) for name in times
+    }
+
+    def settled(margin: float) -> list[str]:
+        return [
+            name
+            for name, stamp in stamps.items()
+            if max(stamp["written"], stamp["created"]) <= now - margin
+        ]
+
+    full = read_without_cache(claim_reader, registry)
+    cold = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(cold, full, "some claims were written just now")
+    assert claim_cache(registry).names == settled(10), "the wrong claims were remembered"
+    assert "c04" in settled(10) and "c02" not in settled(10), "the scene is built wrong"
+
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "claims written just now are read anew")
+    assert sorted(warm.opened) == sorted(set(times) - set(settled(10)))
+
+    shutil.rmtree(cache_dir(registry))
+    claim_reader.read(registry, rewrite_after=0, settle_seconds=10 * day)
+    assert claim_cache(registry).names == settled(10 * day), (
+        "the margin doesn't work: a claim younger than it was remembered"
+    )
+    assert "c04" not in settled(10 * day), "the scene is built wrong"
+
+
+def one_byte_changed(good: bytes) -> bytes:
+    """One letter inside a branch name: the file still parses, and the answer from it is wrong."""
+    at = good.index(b"feat/c01-old") + len(b"feat/c01-")
+    return good[:at] + bytes([good[at] ^ 1]) + good[at + 1 :]
+
+
+# Damage → what the cache file becomes. None — not damage of the file's text, the check arranges it.
+CLAIM_CACHE_DAMAGE: dict[str, Any] = {
+    "no file": None,
+    "a folder instead of the file": None,
+    "the file is held": None,
+    "a failure mid-read": None,
+    "an empty file": lambda cache, good: b"",
+    "cut off halfway": lambda cache, good: good[: len(good) // 2],
+    "one byte replaced": lambda cache, good: one_byte_changed(good),
+    "a foreign mark": lambda cache, good: good.replace(b"claim cache 1 ", b"claim cache 0 ", 1),
+    "a foreign recipe": lambda cache, good: good.replace(cache.recipe.encode(), b"0" * 16, 1),
+    "not as many entries as promised": lambda cache, good: cache.text(
+        cache.lines, len(cache.lines) - 1
+    ),
+    "a right digest but unparsable": lambda cache, good: cache.text(
+        [*cache.lines[:-1], cache.lines[-1][:-3]]
+    ),
+    "a right digest but not entries": lambda cache, good: cache.text(["null", "7", '"x"', "[]"]),
+}
+
+
+@needs_pwsh
+@pytest.mark.parametrize("damage", CLAIM_CACHE_DAMAGE)
+def test_a_damaged_cache_is_no_cache(
+    tmp_path: Path, claim_reader: ClaimReader, damage: str
+) -> None:
+    """Whatever happens to the cache file, the reading answers right, doesn't break down and starts
+    the file anew.
+
+    ‼️ An exception that leaves the registry reading is swallowed by the hooks, and they exit with
+    zero: a spoiled cache would silently switch off the guard in every tab. So any trouble with the
+    cache, mid-work with an already accepted entry included, means one thing: there is no cache, read
+    everything.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 4)
+    full = read_without_cache(claim_reader, registry, strict=True)
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+    good = cache.path.read_bytes()
+
+    if damage == "no file":
+        cache.path.unlink()
+    elif damage == "a folder instead of the file":
+        cache.path.unlink()
+        cache.path.mkdir()
+    elif damage == "the file is held":
+        claim_reader.ask("hold", paths=[str(cache.path)])
+    elif damage != "a failure mid-read":
+        broken = CLAIM_CACHE_DAMAGE[damage](cache, good)
+        assert broken != good, "the scene is built wrong: the file stayed as it was"
+        cache.path.write_bytes(broken)
+
+    try:
+        got = claim_reader.read(
+            registry, rewrite_after=0, strict=True, stumble=damage == "a failure mid-read"
+        )
+    finally:
+        claim_reader.ask("free")
+    assert_same_reading(got, full, damage)
+    assert set(got.opened) == set(names), f"a spoiled cache was trusted: opened {got.opened}"
+
+    if damage == "a folder instead of the file":
+        # While the folder is there, there's no place for the file; the reading works all the same.
+        cache.path.rmdir()
+        claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names, "the cache wasn't started anew"
+    assert claim_reader.read(registry, rewrite_after=0).opened == []
+
+
+def stored_fields(
+    entry: dict[str, Any], own_text: dict[str, Any], above: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], Any]]:
+    """Every stored field of a cache entry: path and value. The claim's own text is not entered."""
+    for name, value in entry.items():
+        yield (*above, name), value
+        if isinstance(value, dict) and value != own_text:
+            yield from stored_fields(value, own_text, (*above, name))
+
+
+def values_of_another_type(value: object) -> list[object]:
+    """What to put in a field so its kind becomes foreign: string, string list, flag, object."""
+    if isinstance(value, bool):
+        return [None, "yes"]
+    if isinstance(value, str):
+        return [None, 7, ["x"]]
+    if isinstance(value, list):
+        return [None, "x", [7]]
+    if isinstance(value, dict):
+        return [None, "x", ["x"]]
+    return [7]
+
+
+def with_field(entry: dict[str, Any], path: tuple[str, ...], change: Any) -> dict[str, Any]:
+    """A copy of the entry where field `path` is replaced by what `change(name, value)` returns."""
+    here, deeper = path[0], path[1:]
+    changed: dict[str, Any] = {}
+    for name, value in entry.items():
+        if name != here:
+            changed[name] = value
+        elif deeper:
+            changed[name] = with_field(value, deeper, change)
+        else:
+            changed.update(change(name, value))
+    return changed
+
+
+def entries_of_another_shape(entry: dict[str, Any], own_text: dict[str, Any]) -> dict[str, Any]:
+    """All spoiled shapes of one cache entry: how it is spoiled → the entry itself.
+
+    Field names are taken from the entry: which they are is the library's call, and a new field gets
+    here by itself.
+    """
+    shapes: dict[str, Any] = {"an extra field in the entry": {**entry, "Extra": "x"}}
+    for path, value in stored_fields(entry, own_text):
+        name = ".".join(path)
+        shapes[f"{name}: no field"] = with_field(entry, path, lambda key, _: {})
+        shapes[f"{name}: the field is named otherwise"] = with_field(
+            entry, path, lambda key, old: {f"{key}2": old}
+        )
+        for other in values_of_another_type(value):
+            said = json.dumps(other, ensure_ascii=False)
+            shapes[f"{name}: instead of the value {said}"] = with_field(
+                entry, path, lambda key, _, other=other: {key: other}
+            )
+        if isinstance(value, dict) and value != own_text:
+            shapes[f"{name}: an extra field inside"] = with_field(
+                entry, path, lambda key, old: {key: {**old, "Extra": "x"}}
+            )
+    return shapes
+
+
+@needs_pwsh
+def test_a_cached_entry_of_another_shape_is_no_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """An entry with a missing, extra or renamed field, or a value of a foreign kind — no cache.
+
+    ‼️ The quietest of the cache's troubles. Mark, recipe and digest are right, and the shell doesn't
+    break on a missing field — it answers with emptiness: a released claim without its closedness flag
+    read as open, a claim without a wave took no number. There was no error in either case, there was
+    a wrong answer. There is nothing to catch here, so an entry's shape is checked before it is
+    believed, and EVERY entry's: the one spoiled here is the last.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 2, first=2)
+    full = read_without_cache(claim_reader, registry)
+    assert full.of("c03")["Closed"] == "Boolean True", "the scene is built wrong: c03 not released"
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+    entries = dict(cache.entries)
+
+    # First we plant a file reassembled without harm: it must be believed. Otherwise refusing all the
+    # rest would speak not of an entry's shape but of the stand being unable to assemble a good file.
+    files = {
+        "no harm": cache.text([json.dumps(one, ensure_ascii=False) for one in entries.values()])
+    }
+    seen: set[frozenset[tuple[str, ...]]] = set()
+    for name in reversed(names):
+        own_text = json.loads((registry / f"{name}.json").read_text(encoding="utf-8"))
+        fields = frozenset(path for path, _ in stored_fields(entries[name], own_text))
+        if fields in seen:
+            continue
+        seen.add(fields)
+        for harm, broken in entries_of_another_shape(entries[name], own_text).items():
+            whole = [one for other, one in entries.items() if other != name]
+            files[f"{name}, {harm}"] = cache.text(
+                [json.dumps(one, ensure_ascii=False) for one in [*whole, broken]]
+            )
+    rounds = []
+    for number, content in enumerate(files.values()):
+        file = tmp_path / f"cache-{number:03}.txt"
+        file.write_bytes(content)
+        rounds.append({"put": str(file)})
+    readings = claim_reader.read_rounds(
+        registry, rewrite_after=0, cache=str(cache.path), rounds=rounds
+    )
+
+    untouched, *damaged = readings
+    assert_same_reading(untouched, full, "no harm")
+    assert untouched.opened == [], "a good file wasn't believed — the rest says nothing about harm"
+    assert len(damaged) > 10, f"suspiciously few stored fields: {list(files)}"
+    faults = []
+    for (harm, put), got in zip(list(files.items())[1:], damaged):
+        if got.refusal or got.picture != full.picture:
+            faults.append(f"{harm}: A DIFFERENT ANSWER {got.refusal}")
+        elif sorted(got.opened) != names:
+            faults.append(f"{harm}: the entry was believed, opened only {got.opened}")
+        elif got.head.encode("ascii") == put.partition(b"\n")[0]:
+            faults.append(f"{harm}: the spoiled file stayed in place")
+    assert not faults, "a cache of a foreign shape was believed:\n" + "\n".join(faults)
+
+
+def library_with_a_note_in(text: str, function: str) -> str:
+    """The library's text with one extra comment line at the end of the named function."""
+    start = text.index(f"function {function} {{")
+    end = text.index("\n}", start)
+    return text[:end] + "\n    # a stand's edit" + text[end:]
+
+
+@needs_pwsh
+def test_any_edit_of_the_library_starts_its_own_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Any edit of the library, even of a comment, starts its own cache file, and the former one is
+    not believed.
+
+    Were there a list of "functions the stored data depends on" to edit, one day it would be
+    forgotten: a new version refuses a claim the former one accepted, and the former one's cache says
+    "accepted". So the recipe is a digest of the whole LOADED text. Not of the path: every worktree
+    has its own copy of the kit, and identical ones must share one cache. And not of the file on disk:
+    an update replaces it under a hook already at work, and that one would put entries of the former
+    kind under the new one's name.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    ours, twin = tmp_path / "kit" / "lib", tmp_path / "copy-of-kit" / "lib"
+    for folder in (ours, twin):
+        shutil.copytree(COORDINATION_DIR / "lib", folder)
+    library = twin / "wave-board-lib.ps1"
+    text = library.read_bytes().decode("utf-8")
+
+    def files() -> set[str]:
+        return {path.name for path in cache_dir(registry).glob("*")}
+
+    claim_reader.read(registry, rewrite_after=0, lib=str(ours / library.name))
+    assert claim_cache(registry).names == names
+    same = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+    assert same.opened == [], (
+        "the same library in another folder didn't know the cache — the recipe depends on the path"
+    )
+
+    known = files()
+    for function in ("Read-ClaimRecord", "Get-ClaimState", "Format-ClaimLine"):
+        library.write_bytes(library_with_a_note_in(text, function).encode("utf-8"))
+        got = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+        assert sorted(got.opened) == names, (
+            f"after an edit of {function} the former library's cache was believed: {got.opened}"
+        )
+        assert len(files() - known) == 1, f"an edit of {function} gave no cache file of its own"
+        known = files()
+
+    other = text + "\nfunction Get-WaveKey { param([string]$Raw) return 'another-wave' }\n"
+    library.write_bytes(other.encode("utf-8"))
+    got = claim_reader.read(registry, rewrite_after=0, lib=str(library))
+    assert {entry["WaveKey"] for entry in got.picture} == {"String «another-wave»"}, (
+        "the new library answered with keys the former one had computed"
+    )
+
+    # The library file was changed when the old text is already loaded: the cache is still its own.
+    known = files()
+    update = tmp_path / "update.ps1"
+    update.write_bytes((text + "\n# the next version\n").encode("utf-8"))
+    caught = claim_reader.read(
+        registry, rewrite_after=0, lib=str(ours / library.name), swap=str(update)
+    )
+    assert caught.opened == [], "the recipe was taken from disk, not from the loaded code"
+    assert files() == known, "the loaded old code started a cache under the new library's name"
+
+
+def thaw(registry: Path, snapshot: Path) -> None:
+    """Returns the cache folder to what lay on disk at the moment of the snapshot."""
+    shutil.rmtree(cache_dir(registry), ignore_errors=True)
+    shutil.copytree(snapshot, cache_dir(registry))
+
+
+@needs_pwsh
+def test_a_killed_reading_leaves_a_cache_and_the_next_opens_only_the_rest(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A reading killed halfway is not lost: the next one opens only the rest, and the chain closes.
+
+    A full reading costs more than a hook's time limit — that's what the cache is for. Were it saved
+    only at the end, a cut off reading would leave nothing, the next one would be cut off at the same
+    place, and so on until the first quiet minute: the hooks are silent exactly when needed.
+
+    The first reading is killed for real, at the seventh claim. The second "breaks off" by a snapshot
+    of the cache folder at the same moment: the same lies on disk, with no extra start of the shell.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 16)
+    full = read_without_cache(claim_reader, registry)
+    pace = {"rewrite_after": 2, "save_seconds": 0}
+
+    claim_reader.send("read", **claim_reader.reading(registry, at=7, deed="kill", **pace))
+    assert claim_reader.answer() is None, "the reading wasn't killed — the rest says nothing"
+    first = claim_cache(registry).names
+    assert 3 <= len(first) <= 6, f"of the six read, {len(first)} were put aside: {first}"
+
+    snapshot = tmp_path / "snapshot"
+    second = claim_reader.read(registry, at=7, deed="snapshot", aside=str(snapshot), **pace)
+    assert_same_reading(second, full, "a reading on top of what was put aside")
+    assert sorted(second.opened) == sorted(set(names) - set(first)), (
+        f"put aside {first}, yet opened {second.opened}"
+    )
+    thaw(registry, snapshot)
+    saved = claim_cache(registry).names
+    assert set(first) < set(saved), f"the second reading lost what the first put: {first} → {saved}"
+    assert len(saved) >= len(first) + 3, f"the second reading put aside little: {first} → {saved}"
+
+    third, last = claim_reader.read_rounds(registry, rounds=[{}, {}], **pace)
+    assert_same_reading(third, full, "a reading that got to the end")
+    assert sorted(third.opened) == sorted(set(names) - set(saved))
+    assert_same_reading(last, full, "after a chain of cut off readings")
+    assert len(last.opened) <= 2, f"the chain didn't close into a full cache: opened {last.opened}"
+
+
+@needs_pwsh
+def test_progress_is_saved_by_the_clock_and_never_over_a_fuller_file(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Putting aside what is done doesn't mean writing the file over and over, nor wiping out a
+    neighbour's work.
+
+    The time since the last save isn't up — there is no file at all until the reading ends. It is up,
+    and meanwhile a neighbour has put a file fuller than ours — it is left alone to the end of the
+    reading. A poorer one — ours is put over it.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 12)
+    pace = {"rewrite_after": 2, "save_seconds": 0, "watch": True}
+
+    patient = claim_reader.read(registry, **{**pace, "save_seconds": 3600})
+    cache = claim_cache(registry)
+    assert cache.names == names, "a reading that got to the end didn't save everything"
+    assert patient.on_disk == [-1] * 12, (
+        f"the time wasn't up, yet the cache file was written mid-read: {patient.on_disk}"
+    )
+
+    fuller, poorer = tmp_path / "fuller.txt", tmp_path / "poorer.txt"
+    fuller.write_bytes(cache.path.read_bytes())
+    poorer.write_bytes(cache.text(cache.lines[-1:]))
+
+    def with_a_neighbour(file: Path) -> list[int]:
+        """How many entries lay on disk at each opening from the second on: planted right then."""
+        shutil.rmtree(cache_dir(registry))
+        got = claim_reader.read(
+            registry, at=2, deed="neighbour", aside=str(file), cache=str(cache.path), **pace
+        )
+        assert len(got.opened) == 12, (
+            f"no cache at the start of the reading, yet opened {got.opened}"
+        )
+        # A tail shorter than the threshold may stay unsaved.
+        assert len(claim_cache(registry).names) >= 10, "a finished reading didn't save everything"
+        return got.on_disk[1:]
+
+    beside_fuller = with_a_neighbour(fuller)
+    assert set(beside_fuller) == {12}, (
+        f"what was put aside lay over a neighbour's fuller file: {beside_fuller}"
+    )
+    beside_poorer = with_a_neighbour(poorer)
+    assert beside_poorer[0] == 1, "the scene is built wrong: the neighbour's file didn't land"
+    assert beside_poorer[-1] >= 8, (
+        f"the neighbour's file is poorer than ours, yet the work wasn't put aside: {beside_poorer}"
+    )
+
+
+@needs_pwsh
+@pytest.mark.parametrize("changed", ["all", "every second one"])
+def test_a_stale_cache_neither_blocks_the_progress_nor_loses_what_is_still_valid(
+    tmp_path: Path, claim_reader: ClaimReader, changed: str
+) -> None:
+    """A cache gone stale all at once is no hindrance to a reading, and what is still good in it
+    isn't wiped out by work half done.
+
+    The claims' times changed — the registry was moved or taken out of a copy. The stale file holds
+    more entries than a cut off reading managed to read; were it to give way to "the fuller one",
+    nothing would ever be put aside. And if half went stale, the other half is still good, even the
+    part the reading hadn't reached: wipe it — and the next one would open what hadn't changed.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 16)
+    pace = {"rewrite_after": 2, "save_seconds": 0}
+    full = claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+    stale = names if changed == "all" else names[::2]
+    claim_reader.settle(registry, *stale, days=2)
+
+    snapshot = tmp_path / "snapshot"
+    broken_off = claim_reader.read(registry, at=7, deed="snapshot", aside=str(snapshot), **pace)
+    assert_same_reading(broken_off, full, "the cache is stale")
+    assert sorted(broken_off.opened) == stale, f"opened {broken_off.opened}"
+    read_by_then = broken_off.opened[:6]
+
+    thaw(registry, snapshot)
+    after = claim_reader.read(registry, **pace)
+    assert_same_reading(after, full, "after a cut off reading")
+    assert set(after.opened) <= set(stale), (
+        f"work half done wiped out good entries: {sorted(set(after.opened) - set(stale))}"
+    )
+    done = set(read_by_then) - set(after.opened)
+    assert len(done) >= 3, f"read before the break: {read_by_then}, opened anew: {after.opened}"
+
+
+@needs_pwsh
+def test_a_broken_empty_or_busy_claim_refuses_the_strict_reader_through_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The strict reader refuses over an unread claim in the same words, though the cache is ready.
+
+    By a registry without such a claim a taken number would get picked — that's why the refusal
+    exists. The cache has no right to swallow it along with its own failures, nor to answer with the
+    former text of a claim spoiled since. The tolerant reader goes on without it, as before.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_cache(registry).names == names
+
+    scenes = {
+        "a fragment": ("c07", '{"wave": "wave9", '),
+        "empty": ("c07", ""),
+        "busy": ("c07", plain_claim(7)),
+        "the cached one is spoiled": ("c01", '{"wave": "wave9", '),
+    }
+    for scene, (name, text) in scenes.items():
+        path = lay_claim(registry, name, text)
+        claim_reader.settle(registry, name, days=1)
+        if scene == "busy":
+            claim_reader.ask("hold", paths=[str(path)])
+        try:
+            for strict in (True, False):
+                asked = {"strict": strict, "patience_ms": 0}
+                full = read_without_cache(claim_reader, registry, **asked)
+                got = claim_reader.read(registry, rewrite_after=0, **asked)
+                assert_same_reading(got, full, f"{scene}, strict reading: {strict}")
+                assert got.opened == [name], f"{scene}: opened {got.opened}"
+                if strict:
+                    assert str(path) in got.refusal, f"{scene}: the refusal didn't name the file"
+                else:
+                    assert got.refusal == "" and got.names == sorted(set(names) - {name})
+        finally:
+            claim_reader.ask("free")
+        path.unlink()
+
+
+@needs_pwsh
+def test_a_claim_only_the_shell_can_parse_is_never_kept(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A claim with a comment, an extra comma and other liberties is read but not remembered.
+
+    The shell's parsing forgives more than JSON allows, and in the cache file a claim's text lies on
+    one line: a comment "to the end of the line" would eat everything after it. Such a claim — edited
+    by hand — is opened every time. So is a claim that is a link: the folder listing speaks of the
+    link itself, and an edit of the file it leads to can't be seen from the listing.
+    """
+    registry = tmp_path / "streams"
+    plain = lay_plain_claims(claim_reader, registry, 1)
+    strict_text = {number: plain_claim(number) for number in range(2, 7)}
+    loose = {
+        "c02": strict_text[2].replace("\n", "\n  // edited by hand\n", 1),
+        "c03": strict_text[3][:-2] + ",\n}",
+        "c04": f"[{strict_text[4]}]",
+        "c05": strict_text[5].replace('"feat/c05"', "'feat/c05'"),
+    }
+    for name, text in loose.items():
+        lay_claim(registry, name, text)
+    claim_reader.settle(registry)
+    # A link can't be given an old time on every system, so the margin is pushed into the future here:
+    # by time any claim is fit, and all that's left is that it is a link.
+    pace = {"rewrite_after": 0, "settle_seconds": -3600}
+    behind = tmp_path / "behind-the-link.json"
+    behind.write_text(strict_text[6], encoding="utf-8")
+    try:
+        (registry / "c06.json").symlink_to(behind)
+        linked = ["c06"]
+    except OSError:
+        linked = []  # Without the right to make links the rest remains; on Linux it is always there.
+
+    full = read_without_cache(claim_reader, registry)
+    assert full.names == sorted([*plain, *loose, *linked]), "the shell didn't parse every claim"
+    cold = claim_reader.read(registry, **pace)
+    assert_same_reading(cold, full, "JSON liberties, no cache")
+    assert claim_cache(registry).names == plain, (
+        "a claim whose text isn't strict JSON was remembered"
+    )
+    before = claim_cache(registry).path.stat().st_mtime_ns
+
+    if linked:
+        behind.write_text(plain_claim(6, name="behind the link"), encoding="utf-8")
+        full = read_without_cache(claim_reader, registry)
+        assert "behind the link" in full.of("c06")["Record"], "the scene is built wrong"
+    warm = claim_reader.read(registry, **pace)
+    assert_same_reading(warm, full, "JSON liberties, the cache is ready")
+    assert sorted(warm.opened) == sorted([*loose, *linked])
+    assert claim_cache(registry).path.stat().st_mtime_ns == before, (
+        "the file was rewritten though there was nothing to remember — and so on every reading"
+    )
+
+
+@needs_pwsh
+def test_white_space_around_a_claim_does_not_switch_the_cache_off(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Spaces and line breaks outside a claim's braces are no hindrance to the cache.
+
+    That's what a hand edit leaves: the editor appends a line break at the end. The claim stays strict
+    JSON and gets remembered, while a line with such edges would fail the shape check — and because of
+    that one the cache would be disbelieved whole, on every reading.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    lay_claim(registry, "c02", plain_claim(2) + "\n")
+    lay_claim(registry, "c03", "  " + plain_claim(3))
+    claim_reader.settle(registry, "c02", "c03")
+
+    full = read_without_cache(claim_reader, registry)
+    cold = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(cold, full, "spaces at the edges, no cache")
+    assert claim_cache(registry).names == names
+    warm = claim_reader.read(registry, rewrite_after=0)
+    assert_same_reading(warm, full, "spaces at the edges, the cache is ready")
+    assert warm.opened == [], f"the cache wasn't believed, opened anew: {warm.opened}"
+
+
+@needs_pwsh
+def test_several_processes_read_and_rewrite_the_cache_at_once(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Several tabs read and rewrite the cache at once — each gets a full and right list.
+
+    The cache has no lock on purpose: one writes beside and moves into place, so a reader sees the
+    former file or the new one, but not half. Here are three processes with six readings in a row
+    each; before every second one the cache is deleted, so writing goes on all the time. After them
+    nothing but the cache itself must remain in the folder.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 8)
+    full = read_without_cache(claim_reader, registry)
+    claim_reader.read(registry, rewrite_after=0)
+    cache = claim_cache(registry)
+
+    others = [ClaimReader(tmp_path / f"reader-{number}") for number in (1, 2)]
+    try:
+        # First bring the shells up, then ask all at once: otherwise the first finishes while the
+        # second is starting, and nobody gets in anybody's way.
+        for reader in others:
+            reader.ask("free")
+        crowd = [claim_reader, *others]
+        for reader in crowd:
+            asked = reader.reading(
+                registry,
+                strict=True,
+                rewrite_after=0,
+                save_seconds=0,
+                cache=str(cache.path),
+                rounds=[{"drop": number % 2 == 0} for number in range(6)],
+            )
+            reader.send("read", **asked)
+        answers = [reader.answer() for reader in crowd]
+    finally:
+        for reader in others:
+            reader.close()
+
+    readings = [Reading(**one) for said in answers if said for one in said["readings"]]
+    assert len(readings) == 18, "one of the shells didn't get to the end"
+    for got in readings:
+        assert_same_reading(got, full, "a reading in a race")
+    assert any(len(got.opened) < len(names) for got in readings), (
+        "nobody made use of the cache — the scene says nothing about reading in a race"
+    )
+    left = {path.name for path in cache_dir(registry).iterdir()}
+    assert left <= {cache.path.name}, f"after the reading in a race these remained: {left}"
+    claim_reader.read(registry, rewrite_after=0)
+    assert claim_reader.read(registry, rewrite_after=0).opened == []
+
+
+@needs_pwsh
+def test_the_clock_and_the_worktrees_are_never_taken_from_the_cache(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The claim hasn't changed, yet the answer about it must: time goes by, worktrees are made and
+    removed.
+
+    An open claim falls silent by itself, without a single write into the file, and a worktree's
+    current branch is the stream's name findings are sent to it by. Were the cache to remember them, a
+    closed tab would be listed as live, and a name gone with its tree would take findings away from
+    whoever carries it now. The cache is started here by a reading with trees PRESENT: the names from
+    git were at its hand.
+    """
+    registry = tmp_path / "streams"
+    for number, name in enumerate(("clock", "tree", "own", "bare"), start=1):
+        fields = open_claim(
+            stand_tree(name),
+            stream=str(number),
+            branch=f"feat/{name}",
+            former_branches=[f"feat/{name}-now", f"feat/{name}-old"],
+            claimed_at=hours_ago(48),
+            seen_at=hours_ago(6),
+        )
+        lay_claim(registry, name, json.dumps(fields))
+    claim_reader.settle(registry)
+
+    def world(**trees: str) -> dict[str, object]:
+        return {
+            "trees": [
+                {"path": stand_tree(name), "branch": branch} for name, branch in trees.items()
+            ]
+        }
+
+    here = {"root": stand_tree("own"), "own_names": ["own", "own-from-git"]}
+    with_trees = {**world(tree="feat/tree-now", bare="feat/bare-from-git"), **here}
+    cold = claim_reader.read(registry, rewrite_after=0, **with_trees)
+    assert cold.of("tree")["Remembered"] == "Object[][String «tree-old»]", cold.of("tree")
+    assert "bare-from-git" in cold.of("bare")["Current"], cold.of("bare")
+    assert "own-from-git" in cold.of("own")["Current"], cold.of("own")
+    text = claim_cache(registry).path.read_text(encoding="utf-8")
+    for name in ("bare-from-git", "own-from-git"):
+        assert name not in text, f"a name that came from git got into the cache: {name}"
+
+    scenes: dict[str, dict[str, object]] = {
+        "trees in place": with_trees,
+        "trees gone": world(),
+        "a tree on another branch": world(tree="feat/tree-later"),
+        "time has passed": {**world(), "alive_hours": 3},
+    }
+    seen = {}
+    for scene, stand in scenes.items():
+        full = read_without_cache(claim_reader, registry, **stand)
+        got = claim_reader.read(registry, rewrite_after=0, **stand)
+        assert_same_reading(got, full, scene)
+        assert got.opened == [], f"{scene}: claims unchanged, yet opened {got.opened}"
+        seen[scene] = got
+    # The scenes really differ — otherwise the equality above says nothing.
+    gone = seen["trees gone"]
+    assert gone.of("tree")["Current"] == "Object[][String «tree»]"
+    assert gone.of("tree")["Remembered"] == "Object[][String «tree-now», String «tree-old»]"
+    assert "tree-later" in seen["a tree on another branch"].of("tree")["Current"]
+    assert gone.of("clock")["State"] == "String «live»"
+    assert seen["time has passed"].of("clock")["State"] == "String «silent»"
+
+
+@needs_pwsh
+def test_a_small_registry_has_no_cache_and_deleting_it_changes_nothing(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """Up to thirty-two claims there is no cache at all, and it can be deleted at any time — the
+    answer is the same.
+
+    The numbers here are the real ones, with no replacements. A registry that gets no cache doesn't
+    pay for it either: the recipe is a digest of the library's whole text, and it would be computed for
+    nothing on every turn and every commit.
+
+    The thirty-third doesn't count while it can't be remembered: otherwise a registry with one claim
+    edited by hand would rewrite the file in vain. And a small edit doesn't rewrite the file: opening
+    the claim once more is cheaper than writing everything anew on every turn of every tab.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 32)
+    tiny = claim_reader.read(registry)
+    assert tiny.names == names
+    assert tiny.recipes == 0, "such a registry never has a cache, yet a recipe was computed for it"
+
+    lay_claim(registry, "by-hand", "// edited by hand\n" + plain_claim(40))
+    claim_reader.settle(registry, "by-hand")
+    small = claim_reader.read(registry)
+    assert small.names == sorted([*names, "by-hand"])
+    assert not cache_dir(registry).exists(), "a cache was started for a registry that needs none"
+
+    names += lay_plain_claims(claim_reader, registry, 1, first=33)
+    full = claim_reader.read(registry)
+    assert claim_cache(registry).names == names
+    assert full.recipes == 1, "the recipe counter is idle — the zero above said nothing"
+    before = claim_cache(registry).path.read_bytes()
+
+    lay_claim(registry, "c01", plain_claim(1))
+    claim_reader.settle(registry, "c01", days=2)
+    warm = claim_reader.read(registry)
+    assert_same_reading(warm, full, "the cache is ready")
+    assert sorted(warm.opened) == ["by-hand", "c01"]
+    assert claim_cache(registry).path.read_bytes() == before, "the file was rewritten for one claim"
+
+    shutil.rmtree(cache_dir(registry))
+    again = claim_reader.read(registry)
+    assert_same_reading(again, full, "the cache folder was deleted")
+    assert claim_cache(registry).names == names
+
+
+@needs_pwsh
+def test_unchanged_claims_are_not_opened_at_all(tmp_path: Path, claim_reader: ClaimReader) -> None:
+    """With a ready cache unchanged claims aren't opened at all — let someone else hold every one.
+
+    Opening is the price: on a thousand files it eats a hook's time limit, and with an antivirus many
+    times over. The counter sees only reading through `Read-ClaimRecord`, so all the registry's files
+    are also held tight: by whatever route they were opened, the strict reader would refuse. A busy
+    neighbour used to stop the picking of a number or drop off the list — unchanged, it now honestly
+    answers from the cache.
+
+    The registry is pairs of takeovers, five claims have live trees: the reading's costly passes are
+    at work too.
+    """
+    registry = tmp_path / "streams"
+
+    def paired_claim(number: int, **extra: object) -> str:
+        """Claims come in pairs on one address: the even one took it from the odd one."""
+        if number % 2 == 0:
+            extra[TAKEN_FROM_FIELD] = stand_tree(f"c{number - 1:02}")
+            extra[TAKEN_AT_FIELD] = "2026-01-10T11:00:00"
+        return plain_claim(number, stream=str((number + 1) // 2), state="open", **extra)
+
+    names = [f"c{number:02}" for number in range(1, 21)]
+    for number, name in enumerate(names, start=1):
+        lay_claim(registry, name, paired_claim(number))
+    claim_reader.settle(registry)
+    world = {
+        "trees": [{"path": stand_tree(name), "branch": f"feat/{name}-now"} for name in names[:5]],
+        "strict": True,
+        "patience_ms": 0,
+        "rewrite_after": 0,
+    }
+    cold = claim_reader.read(registry, **world)
+    assert sorted(cold.opened) == names
+    assert cold.of("c01")["TakenBy"] == "record c02", "the scene is built wrong: no takeover"
+    assert cold.carried == len(names), (
+        f"carried names computed {cold.carried} times for {len(names)} claims read"
+    )
+    assert claim_cache(registry).names == names
+
+    claim_reader.ask("hold", paths=[str(registry / f"{name}.json") for name in names])
+    try:
+        warm = claim_reader.read(registry, **world)
+    finally:
+        claim_reader.ask("free")
+    assert_same_reading(warm, cold, "all claims held, the cache is ready")
+    assert warm.opened == [], f"claims unchanged, yet they were opened: {warm.opened}"
+    assert warm.carried <= 5, (
+        f"names from git are needed for five claims with a live tree, computed: {warm.carried}"
+    )
+
+    lay_claim(registry, "c20", paired_claim(20, name="edited"))
+    changed = claim_reader.read(registry, **world)
+    assert changed.opened == ["c20"], f"one claim was edited, yet opened {changed.opened}"
+
+
+def put_cache_file(folder: Path, name: str, text: str, days: float) -> Path:
+    """A file in the cache folder nobody has touched for so many days."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(text, encoding="utf-8")
+    age(path, days * 24 * 3600)
+    return path
+
+
+def unused_cache(recipe: str) -> str:
+    """The cache of another library version: no entries, but a genuine first line."""
+    return f"{CLAIM_CACHE_MARK} 1 {recipe} 0 {hashlib.sha256(b'').hexdigest()}\n"
+
+
+@needs_pwsh
+def test_the_cache_cleanup_removes_only_its_own_old_files(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """A cache unused for a month is removed; a stranger's, a fresh one and the registry itself are
+    left alone.
+
+    Deletion is irreversible, and the README promises for this folder: only what is recognized by its
+    content gets deleted. So a similar name is not enough — the first line must be the mark. The
+    leftover of a write cut off between "wrote beside" and "moved" carries no mark and is recognized by
+    the exact look of its name. The claims here are over a year old: age is no reason to delete one.
+    """
+    registry = tmp_path / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    claim_reader.settle(registry, days=400)
+    folder = cache_dir(registry)
+    old = "00112233aabbccdd"
+    doomed = [
+        put_cache_file(folder, f"claims-{old}.txt", unused_cache(old), days=40),
+        put_cache_file(folder, f"claims-{old}.txt.tmp-4321", "a fragment", days=40),
+    ]
+    spared = [
+        put_cache_file(folder, "claims-44556677.txt", "another program's list", days=400),
+        put_cache_file(folder, "claims-ffeeddccbbaa0099.txt", "our name, no mark", days=400),
+        put_cache_file(folder, "claims-notes.tmp-old", "a stranger's temporary", days=400),
+        put_cache_file(folder, "notes.txt", "notes", days=400),
+        # A copy of the kit of another version is using its own cache right now too.
+        put_cache_file(folder, "claims-8899aabbccddeeff.txt", unused_cache("8899aabbccddeeff"), 20),
+        # Possibly being written right now.
+        put_cache_file(folder, f"claims-{old}.txt.tmp-99", "a fragment", days=0.001),
+    ]
+    claims = every_entry(registry)
+
+    got = claim_reader.read(registry, rewrite_after=0)
+    assert got.names == names, "the cache folder's content got into the claim list"
+    fresh = set(folder.iterdir()) - set(doomed) - set(spared)
+    assert len(fresh) == 1, f"no claim cache: the reading left {fresh} in its folder"
+    for path in spared:
+        assert path.exists(), f"the cleanup deleted {path.name} — deletion is irreversible"
+    for path in doomed:
+        assert not path.exists(), f"its own old file {path.name} stayed after the cleanup"
+    assert every_entry(registry) == claims, "the reading changed the registry itself"
+
+
+@needs_pwsh
+def test_the_cache_cleanup_never_enters_a_folder_that_is_a_link(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The cache folder turned out to be a link or a folder junction — there is no cleanup at all.
+
+    Anything may lie behind a link. That the same file in an ordinary folder does get deleted is said
+    by the check above: without it the silence here would mean nothing.
+    """
+    registry = tmp_path / "behind-a-link" / "streams"
+    names = lay_plain_claims(claim_reader, registry, 3)
+    far = tmp_path / "somewhere-far"
+    recipe = "00112233aabbccdd"
+    behind = put_cache_file(far, f"claims-{recipe}.txt", unused_cache(recipe), days=40)
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(far), str(cache_dir(registry)))
+        else:
+            os.symlink(far, cache_dir(registry), target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"a folder link can't be made here: {error}")
+
+    got = claim_reader.read(registry, rewrite_after=0)
+    assert got.names == names and got.refusal == ""
+    assert behind.exists(), (
+        "the cleanup went behind the link and deleted a file in a foreign folder"
+    )
+
+
+@needs_pwsh
+def test_the_numbers_of_the_cache_are_the_agreed_ones(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The cache's numbers are the agreed ones, and each lives in its own function: the checks above
+    replace them.
+
+    Were a function gone or renamed, the replacement would silently stop working, and the checks
+    standing on it would speak of something else.
+    """
+    said = claim_reader.ask("read", **claim_reader.reading(tmp_path / "streams"))
+    assert said["numbers"] == CLAIM_CACHE_NUMBERS
+
+
+# From here on the hooks themselves are run. Everything above asks `Get-Claims`, but the guard is not
+# lost in it: an exception that leaves it is swallowed by the hook, which exits with zero, and from
+# outside that can't be told from "nothing to say". So a hook is put where it MUST speak up, and what
+# it said is compared: a hook gone mute has the very same return code.
+
+
+def lay_claims_the_hooks_judge_by(reader: ClaimReader, registry: Path) -> str:
+    """A long written registry that gets a cache; returns the claim deciding both scenes.
+
+    A released claim decides: nobody runs the stream, and its branch is free. Read it as open — and
+    both hooks answer differently. Beside it a live neighbour with the same file, the rest for number.
+
+    ‼️ There is exactly one claim more than the threshold. A reading that drags on puts aside what it
+    has done as soon as the threshold is crossed, and a remainder under the threshold is no longer
+    written out: with more claims, on a busy machine the cache would come out incomplete.
+    """
+    count = CLAIM_CACHE_NUMBERS["Get-ClaimCacheRewriteCount"] + 1
+    neighbour, released = f"c{count - 1:02}", f"c{count:02}"
+    lay_plain_claims(reader, registry, count - 2)
+    busy = {"state": "open", "seen_at": hours_ago(1), "files": ["src/pipe.py"]}
+    lay_claim(registry, neighbour, plain_claim(count - 1, name="Storefronts", **busy))
+    gone = {"state": "released", "session_id": "sess-tab", "branch": "feat/search"}
+    lay_claim(registry, released, plain_claim(count, **gone))
+    reader.settle(registry, neighbour, released)
+    return released
+
+
+def without_the_closed_mark(cache: ClaimCache, registry: Path, claim: str) -> bytes:
+    """A cache with a right digest where this claim's entry lacks the field saying it is closed.
+
+    The field is told by its value, not its name: field names are the library's call.
+    """
+    entries = dict(cache.entries)
+    own_text = json.loads((registry / f"{claim}.json").read_text(encoding="utf-8"))
+    marks = [path for path, value in stored_fields(entries[claim], own_text) if value is True]
+    assert marks, (
+        f"the scene is built wrong: the entry doesn't show it's released: {entries[claim]}"
+    )
+    for path in marks:
+        entries[claim] = with_field(entries[claim], path, lambda key, _: {})
+    return cache.text([json.dumps(one, ensure_ascii=False) for one in entries.values()])
+
+
+def assert_the_hook_speaks_with_any_cache(
+    reader: ClaimReader, registry: Path, decisive: str, speak: Callable[[], str], *expected: str
+) -> None:
+    """A hook says one and the same word for word: no cache yet, the cache ready, the cache spoiled.
+
+    That the cache is really at work is seen every time. The first run started it. On the second all
+    remembered claims are held tight: had the hook read them from files, it would have kept silent or
+    not said everything. After a harm the file is started anew — so it was opened and disbelieved.
+
+    There are two harms, both with a right digest: it doesn't give the forgery away, and things get to
+    the dangerous places. On the first the parsing breaks. On the second nothing breaks at all — a
+    released claim simply reads as open.
+    """
+    cold = speak()
+    for words in expected:
+        assert words in cold, f"no cache yet, and the hook didn't say '{words}': {cold!r}"
+    cache = claim_cache(registry)
+    count = CLAIM_CACHE_NUMBERS["Get-ClaimCacheRewriteCount"] + 1
+    assert cache.names == [f"c{number:02}" for number in range(1, count + 1)]
+    unparsable = CLAIM_CACHE_DAMAGE["a right digest but unparsable"]
+    damaged = {
+        "unparsable": unparsable(cache, cache.path.read_bytes()),
+        "no closedness flag": without_the_closed_mark(cache, registry, decisive),
+    }
+
+    reader.ask("hold", paths=[str(registry / f"{name}.json") for name in cache.names])
+    try:
+        warm = speak()
+    finally:
+        reader.ask("free")
+    assert warm == cold, f"the cache is ready, and the hook said something else: {warm!r}"
+
+    for harm, broken in damaged.items():
+        cache.path.write_bytes(broken)
+        said = speak()
+        assert said == cold, f"the cache is spoiled ({harm}), and the hook said otherwise: {said!r}"
+        assert claim_cache(registry).path.read_bytes() != broken, (
+            f"the cache is spoiled ({harm}), yet the file stayed in place — it was believed"
+        )
+
+
+@needs_pwsh
+@needs_git
+def test_the_commit_guard_refuses_whatever_the_cache_is(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The commit guard refuses with any cache: its breakage is a commit that went through unasked.
+
+    A subagent commits work, and its tab's stream is released. Such a commit can get through two
+    ways, both silent: reading the registry broke down — the guard steps out of the way; the released
+    claim was read as open — the tab "has a stream", and a subagent under it is let through.
+    """
+    home = stub_project(tmp_path, "home", profile_text())
+    tree = stream_worktree(home, "agent-a1b2c3")
+    registry = home / ".git" / "wave-board" / "streams"
+    released = lay_claims_the_hooks_judge_by(claim_reader, registry)
+    commit = {
+        "session_id": "sess-tab",
+        "agent_id": "a1b2c3",
+        "agent_type": "general-purpose",
+        "cwd": str(tree),
+        "tool_input": {"command": 'git commit -m "x"'},
+    }
+
+    def speak() -> str:
+        done = run_hook(CLAIM_GUARD, tree, commit, home)
+        assert done.returncode == 0, done.stderr
+        if not done.stdout.strip():
+            return ""
+        # Parse rather than compare as a string: every process has its own field order in the answer.
+        answer = json.loads(done.stdout)["hookSpecificOutput"]
+        return f"{answer['permissionDecision']}: {answer['permissionDecisionReason']}"
+
+    assert_the_hook_speaks_with_any_cache(
+        claim_reader, registry, released, speak, "deny: ", "this call comes from a subagent"
+    )
+
+
+@needs_pwsh
+@needs_git
+def test_the_delivery_hook_delivers_whatever_the_cache_is(
+    tmp_path: Path, claim_reader: ClaimReader
+) -> None:
+    """The delivery hook brings a finding with any cache: its breakage looks like "nothing to say".
+
+    The finding is addressed by a branch the tab remembers as its former one. A stream now released
+    ran the same branch: read it as open — the name would stay with it, and the finding would reach
+    nobody. The second answer — about the neighbour editing the same file — is taken wholly from its
+    claim: were it to drop off the list, there would be not a word about the neighbour.
+    """
+    home = stub_project(tmp_path, "home", profile_text())
+    tree = stream_worktree(home)
+    registry = home / ".git" / "wave-board" / "streams"
+    released = lay_claims_the_hooks_judge_by(claim_reader, registry)
+    board = registry.with_name("board.jsonl")
+    board.write_text(board_line(to="feat/search", title="search moved") + "\n", encoding="utf-8")
+    own = open_claim(
+        str(tree),
+        stream="40",
+        branch="feat/wave9-tree",
+        former_branches=["feat/search"],
+        session_id="sess-own",
+        claimed_at=hours_ago(2),
+        seen_at=hours_ago(1),
+        files=["src/pipe.py"],
+        # A time ahead: the list of touched files won't be recomputed, however long the check runs.
+        files_at=hours_ago(-24),
+    )
+    # The hook rewrites its own claim on every turn, and it has no place in the cache. So that the
+    # first run doesn't remember it either, it is written "in the future": else speed would decide.
+    path = lay_claim(registry, "own", json.dumps(own, ensure_ascii=False))
+    claim_reader.date([path], written=time.time() + 24 * 3600)
+
+    def speak() -> str:
+        # What was shown isn't shown again, so every run is the first turn of a new session.
+        shutil.rmtree(tree / ".claude" / ".cache", ignore_errors=True)
+        turn = {"session_id": "sess-own", "cwd": str(tree)}
+        done = run_hook(DELIVER, tree, turn, home, "-Stage", "Prompt")
+        assert done.returncode == 0, done.stderr
+        return context_text(done.stdout)
+
+    assert_the_hook_speaks_with_any_cache(
+        claim_reader, registry, released, speak, "search moved", '"Storefronts"', "src/pipe.py"
     )
 
 
